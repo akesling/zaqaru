@@ -30,6 +30,10 @@
 //               { type: "error", message }
 
 import { Container, Edge, KIND, MountTable, parseTape, standardMounts, text } from "./zaqaru.js";
+import { VirtualRuntime } from "./virtual-runtime.mjs";
+import { virtualPort } from "./virtual-ports.mjs";
+let application = null;
+
 import { Checkpoints } from "./checkpoints.js";
 import { decode, inflate, refill } from "./snapshot.js";
 
@@ -100,8 +104,9 @@ function describe(container) {
   return { meta, interface: manifest?.paths ?? {} };
 }
 
-async function load({ module: moduleBytes, tape: tapeBytes, snapshot: snapshotBytes, checkpointEvery: every, publish }) {
+async function load({ module: moduleBytes, tape: tapeBytes, snapshot: snapshotBytes, checkpointEvery: every, publish, demo }) {
   const started = performance.now();
+  application = null;
   module = await WebAssembly.compile(moduleBytes);
   checkpointEvery = every ?? 2000000;
   checkpoints = new Checkpoints();
@@ -179,6 +184,10 @@ async function load({ module: moduleBytes, tape: tapeBytes, snapshot: snapshotBy
     live = await Container.instantiate(module, mounts);
     live.step(0);
   }
+  if (demo) {
+    application = new VirtualRuntime();
+    Object.assign(application, { container: live, edge, demo, stopped: false });
+  }
   const statistics = live.value("statistics");
   if (statistics.retired !== origin) throw `the container stands at ${statistics.retired}, not the snapshot's ${origin}`;
   checkpoints.add(origin, live);
@@ -216,9 +225,10 @@ async function load({ module: moduleBytes, tape: tapeBytes, snapshot: snapshotBy
 async function advance(by) {
   if (!live || finished !== null) return;
   const target = frontier + by;
+  const yieldAt = performance.now() + 100;
   let idles = 0;
   for (;;) {
-    const turn = live.step(target);
+    const turn = live.step(application ? Math.min(target, frontier + 500000) : target);
     const retired = live.value("statistics").retired;
     if (turn.kind === KIND.FINISHED) {
       finished = turn.status;
@@ -228,11 +238,16 @@ async function advance(by) {
     frontier = retired;
     if (turn.kind === KIND.IDLE) {
       idles++;
+      if (application) { await sleep(5); break; }
       if (idles > 20) break;
       await sleep(5);
       continue;
     }
     if (frontier >= checkpoints.at(checkpoints.length - 1) + checkpointEvery) checkpoints.add(frontier, live);
+    if (application && frontier < target && performance.now() < yieldAt) {
+      await new Promise(resolve => { const channel = new MessageChannel(); channel.port1.onmessage = () => { channel.port1.close(); channel.port2.close(); resolve(); }; channel.port2.postMessage(null); });
+      continue;
+    }
     break;
   }
   if (finished !== null) checkpoints.add(frontier, live);
@@ -353,6 +368,7 @@ onmessage = async (event) => {
     else if (message.type === "advance") await advance(message.by);
     else if (message.type === "seek") await seek(message.at, message.context);
     else if (message.type === "read") readOne(message.id, message.path);
+    else if (message.type === "http-port" || message.type === "socket") virtualPort(application, message);
     else if (message.type === "request") request(message.id, message.port, message.request);
   } catch (why) {
     postMessage({ type: "error", message: String(why?.stack ?? why) });

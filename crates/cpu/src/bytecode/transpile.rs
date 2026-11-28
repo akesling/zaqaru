@@ -795,7 +795,7 @@ impl Emitter {
         let dst = self.register(quick.destination)?;
         let (base, disp) = self.address(quick)?;
         if disp == 0 {
-            self.push(encode(Op::Mov, dst.number, base, 0, Width::Qword, false, false, true, 0, 0));
+            self.push(encode(Op::Mov, dst.number, base, 0, quick.width, false, false, true, 0, 0));
         } else {
             // `regs[dst] = regs[base] + sign_extend(disp)`. There is no zero
             // register to feed `Lea`'s index, so the displacement — which is
@@ -804,7 +804,7 @@ impl Emitter {
             // modifier, since `lea` touches no flags.)
             let scratch = self.temp();
             self.li(scratch, disp as i64 as u64, false);
-            self.push(encode(Op::Add, dst.number, base, scratch, Width::Qword, false, true, true, 0, 0));
+            self.push(encode(Op::Add, dst.number, base, scratch, quick.width, false, true, true, 0, 0));
         }
         Some(())
     }

@@ -166,6 +166,9 @@ pub struct Tcb {
     /// preemption quantum and the deterministic time base `rdtsc` answers
     /// from: one mechanism, two jobs, no polling emitted anywhere.
     pub retired: u64,
+    /// Scheduler-maintained offset that makes the timestamp counter shared
+    /// across threads without changing their individual instruction counts.
+    pub timestamp_base: u64,
     /// The `%fs` base — the thread pointer, as far as every libc is
     /// concerned. `arch_prctl` is what moves it; guest code never writes it,
     /// because `wrfsbase` is not implemented and would be a loud error.
@@ -237,7 +240,9 @@ impl Tcb {
     /// jitter for its backoff, and an even step would hand it the same
     /// value every time.
     pub fn timestamp(&self) -> u64 {
-        self.retired.wrapping_mul(crate::exec::TIMESTAMP_STEP)
+        self.retired
+            .wrapping_add(self.timestamp_base)
+            .wrapping_mul(crate::exec::TIMESTAMP_STEP)
     }
 
     /// The state Linux hands `_start`: every register zero, and a stack
@@ -253,6 +258,7 @@ impl Tcb {
             mxcsr: 0x1f80,
             x87: x87::state::X87State::new(),
             retired: 0,
+            timestamp_base: 0,
             accelerated: 0,
             flags_staleness: Staleness::Unknown,
         }

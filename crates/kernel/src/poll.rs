@@ -909,6 +909,21 @@ impl<S: crate::abi::Store, M: crate::machine::Machine> crate::syscall::Kernel<'_
 
     /// The monotonic clock in nanoseconds, or `None` when none is mounted.
     pub(crate) fn monotonic(&mut self) -> Option<u64> {
+        let host = self.host_monotonic()?;
+        // Absolute deadlines come from the vDSO. Its monotonic timebase can
+        // be ahead of the host after interpolation, so waits must use that
+        // same clock instead of waiting for the host to catch up.
+        if self.timebase.usable != 0 {
+            if let Some(tcb) = self.machine.tcb() {
+                let elapsed = host.saturating_sub(self.timebase_host);
+                return Some(self.timebase.base_monotonic.saturating_add(elapsed)
+                    .max(self.timebase.at(tcb.timestamp(), true)));
+            }
+        }
+        Some(host)
+    }
+
+    pub(crate) fn host_monotonic(&mut self) -> Option<u64> {
         let mut bytes = Vec::new();
         if self.store.read(crate::paths::TIME_MONOTONIC, &mut bytes)
             != crate::abi::StoreOutcome::Present

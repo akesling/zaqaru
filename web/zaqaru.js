@@ -262,6 +262,31 @@ export class Edge {
     this.events.push(`open ${id} ${port} 127.0.0.1:${40000 + id}`, `data ${id}`);
     if (halfClose) this.events.push(`eof ${id}`);
   }
+  /// A persistent browser-side peer. Callbacks run outside the Wasm import so
+  /// consumers cannot accidentally re-enter the guest while it writes bytes.
+  open(port, { onData = () => {}, onClose = () => {} } = {}) {
+    if (!this.published.has(port) || !this.reachable(port)) throw new Error(`port ${port} is not reachable`);
+    const id = this.first + this.connections.length;
+    const connection = { incoming: new Uint8Array(), closed: false, ended: false, onData, onClose };
+    this.connections.push(connection);
+    this.events.push(`open ${id} ${port} 127.0.0.1:${40000 + id}`);
+    return {
+      send: data => {
+        if (connection.closed || connection.ended) throw new Error('connection is closed');
+        if (connection.incoming.length + data.length > 64 * 1024 * 1024) throw new Error('connection input exceeds 64 MiB');
+        const joined = new Uint8Array(connection.incoming.length + data.length);
+        joined.set(connection.incoming); joined.set(data, connection.incoming.length);
+        connection.incoming = joined;
+        this.events.push(`data ${id}`);
+      },
+      close: () => {
+        if (!connection.closed && !connection.ended) {
+          connection.ended = true;
+          this.events.push(`eof ${id}`);
+        }
+      },
+    };
+  }
   drain() {
     if (!this.events.length) return null;
     const batch = this.events.join("\n") + "\n";
@@ -297,10 +322,25 @@ export class Edge {
     if (what === "conn") {
       const connection = this.connections[Number(which) - this.first];
       if (!connection) throw "a connection that is not open";
-      if (leaf === "tx") connection.outgoing.push(data.slice());
+      if (leaf === "tx") {
+        const copy = data.slice();
+        if (connection.onData) {
+          const receive = connection.onData;
+          queueMicrotask(() => receive(copy));
+        }
+        else connection.outgoing.push(copy);
+      }
       else if (leaf === "ctl") {
         if (!connection.closed) {
           connection.closed = true;
+          if (connection.onClose) {
+            connection.incoming = new Uint8Array();
+            const close = connection.onClose;
+            delete connection.onData;
+            delete connection.onClose;
+            queueMicrotask(close);
+            return path;
+          }
           const total = connection.outgoing.reduce((n, part) => n + part.length, 0);
           const response = new Uint8Array(total);
           let at = 0;
@@ -316,7 +356,13 @@ export class Edge {
     throw `${key(path)} is not writable`;
   }
   snapshot() {
-    return this;
+    // Replay reads come from the tape. Its writes must never reach live
+    // browser peers (especially a notebook's still-open WebSocket).
+    const replay = new Edge([...this.published]);
+    replay.load(this.save());
+    replay.write = (path, data) => text(path[2]) === "conn"
+      ? path : Edge.prototype.write.call(replay, path, data);
+    return replay;
   }
   /// What the guest knows of the edge: which ports it listens on, and how
   /// many connections it has been handed. Open connections are not saved —

@@ -242,7 +242,7 @@ impl<S: crate::abi::Store, M: crate::machine::Machine> crate::syscall::Kernel<'_
         let Some(tsc) = self.machine.tcb().map(|thread| thread.timestamp()) else {
             return;
         };
-        let (Some(realtime), Some(monotonic)) = (self.realtime(), self.monotonic()) else {
+        let (Some(realtime), Some(monotonic)) = (self.realtime(), self.host_monotonic()) else {
             // No clock mounted. The page stays unusable and the vDSO sends
             // every caller to the syscall, which answers `EINVAL` — the same
             // refusal by name a container with no `/iso/time` has always
@@ -250,18 +250,25 @@ impl<S: crate::abi::Store, M: crate::machine::Machine> crate::syscall::Kernel<'_
             return;
         };
         let previous = self.timebase;
+        // Rate calibration must compare raw host samples. The published
+        // guest base may have been advanced to preserve monotonicity; using
+        // it as a host sample can retain an obsolete rate indefinitely.
         let multiplier = match previous.usable != 0 {
             // Measured over the interval just ended, so the rate tracks
             // whatever the machine actually does.
             true => Timebase::rate(
-                monotonic.saturating_sub(previous.base_monotonic),
+                monotonic.saturating_sub(self.timebase_host),
                 tsc.wrapping_sub(previous.base_tsc),
             )
             .unwrap_or(previous.multiplier),
             false => Timebase::assumed_rate(),
         };
         let extrapolated = match previous.usable != 0 {
-            true => previous.at(tsc, true),
+            // Preserve host elapsed time even if the guest clock is ahead.
+            // Otherwise an idle guest clock freezes until the host catches
+            // up, turning short Python thread waits into long stalls.
+            true => previous.at(tsc, true).max(previous.base_monotonic
+                .saturating_add(monotonic.saturating_sub(self.timebase_host))),
             false => 0,
         };
         let published = Timebase {
@@ -275,6 +282,7 @@ impl<S: crate::abi::Store, M: crate::machine::Machine> crate::syscall::Kernel<'_
             padding: 0,
         };
         self.timebase = published;
+        self.timebase_host = monotonic;
         self.publish(placed.timebase, published);
     }
 
