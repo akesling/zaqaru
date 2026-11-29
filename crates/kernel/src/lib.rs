@@ -22,6 +22,7 @@
 //! implementation over the host imports, are the `guest` crate's.
 
 pub mod abi;
+pub mod board;
 pub mod errno;
 
 /// Whether the module's allocator zeroes what it frees. Set by the kernel
@@ -54,6 +55,8 @@ pub mod synthetic;
 pub mod syscall;
 pub mod system;
 pub mod thread;
+pub mod timerfd;
+pub mod usb;
 pub mod vdso;
 pub mod vfs;
 pub mod write;

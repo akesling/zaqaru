@@ -76,6 +76,7 @@ pub mod number {
     pub const RT_SIGRETURN: i64 = 15;
     pub const SIGALTSTACK: i64 = 131;
     pub const SOCKET: i64 = 41;
+    pub const SCHED_YIELD: i64 = 24;
     pub const SCHED_GETAFFINITY: i64 = 204;
     pub const SCHED_SETPARAM: i64 = 142;
     pub const SCHED_GETPARAM: i64 = 143;
@@ -115,6 +116,9 @@ pub mod number {
     pub const NANOSLEEP: i64 = 35;
     pub const CLOCK_NANOSLEEP: i64 = 230;
     pub const EVENTFD2: i64 = 290;
+    pub const TIMERFD_CREATE: i64 = 283;
+    pub const TIMERFD_SETTIME: i64 = 286;
+    pub const TIMERFD_GETTIME: i64 = 287;
     pub const PSELECT6: i64 = 270;
     pub const SELECT: i64 = 23;
     pub const UMASK: i64 = 95;
@@ -224,6 +228,7 @@ pub mod number {
             RT_SIGRETURN => "rt_sigreturn",
             SIGALTSTACK => "sigaltstack",
             SOCKET => "socket",
+            SCHED_YIELD => "sched_yield",
             SCHED_GETAFFINITY => "sched_getaffinity",
             SCHED_SETPARAM => "sched_setparam",
             SCHED_GETPARAM => "sched_getparam",
@@ -264,6 +269,9 @@ pub mod number {
             NANOSLEEP => "nanosleep",
             CLOCK_NANOSLEEP => "clock_nanosleep",
             EVENTFD2 => "eventfd2",
+            TIMERFD_CREATE => "timerfd_create",
+            TIMERFD_SETTIME => "timerfd_settime",
+            TIMERFD_GETTIME => "timerfd_gettime",
             PSELECT6 => "pselect6",
             SELECT => "select",
             UMASK => "umask",
@@ -670,7 +678,6 @@ pub struct Kernel<'a, S: Store, M: Machine> {
     /// one and a guest that calls the other must not see two clocks.
     pub timebase: crate::vdso::Timebase,
     /// Raw host monotonic time sampled with the published vDSO base.
-    pub(crate) timebase_host: u64,
     /// The interval timer `setitimer(ITIMER_REAL)` armed, if any.
     ///
     /// Per process rather than per thread, which is what `ITIMER_REAL`
@@ -694,9 +701,18 @@ pub struct Kernel<'a, S: Store, M: Machine> {
     /// because a port table is network-namespace state and a namespace
     /// spans processes. See [`crate::socket`].
     pub sockets: crate::socket::Shared,
+    /// The board on the container's bench, if the image asked for one —
+    /// container state like the socket arena, and shared for the same
+    /// reason. See [`crate::board`].
+    pub board: crate::board::Shared,
     /// Every `eventfd`, shared for the same reason: a copy of a
     /// notification notifies nobody.
     pub events: crate::eventfd::Shared,
+    /// Every `timerfd`, shared the same way.
+    pub timers: crate::timerfd::Shared,
+    /// The USB devices the providers offer, and every open device file.
+    /// See [`crate::usb`].
+    pub usb: crate::usb::Shared,
     /// Every `epoll` instance in *this* process. See [`crate::poll::Epolls`]
     /// for why this one is not shared where the pipes are.
     pub epolls: crate::poll::Held,
@@ -959,13 +975,15 @@ impl<'a, S: Store, M: Machine> Kernel<'a, S, M> {
             owners: std::collections::BTreeMap::new(),
             vdso: None,
             timebase: crate::vdso::Timebase::default(),
-            timebase_host: 0,
             alarm: None,
             dumpable: 1,
             parent_death_signal: 0,
             rings: crate::ring::Shared::default(),
             sockets: crate::socket::Shared::default(),
+            board: crate::board::Shared::default(),
             events: crate::eventfd::Shared::default(),
+            timers: crate::timerfd::Shared::default(),
+            usb: crate::usb::Shared::default(),
             epolls: crate::poll::Held::default(),
             clock: 1,
             status: None,
@@ -1141,9 +1159,17 @@ impl<'a, S: Store, M: Machine> Kernel<'a, S, M> {
 
     /// Attaches `/dev` and `/proc` over the directories the image provides.
     fn mount_synthetics(&mut self) {
+        // The USB devices first, since `/dev` and `/sys` both show them.
+        self.enumerate_usb();
+        let (addresses, sys) = {
+            let usb = self.usb.borrow();
+            let addresses: Vec<u8> = usb.devices.iter().map(|d| d.address).collect();
+            (addresses, crate::synthetic::sys(&usb))
+        };
         for (path, index) in [
-            (&b"/dev"[..], crate::synthetic::dev()),
+            (&b"/dev"[..], crate::synthetic::dev(&addresses)),
             (b"/proc", crate::synthetic::proc(self.executable.as_bytes())),
+            (b"/sys", sys),
         ] {
             let root = self.vfs.root();
             let Ok(point) = self.vfs.resolve(root, path, crate::vfs::Lookup::FOLLOW) else {
@@ -1320,6 +1346,14 @@ impl<'a, S: Store, M: Machine> Kernel<'a, S, M> {
             for id in self.files.epoll_sets() {
                 epolls.acquire(id);
             }
+            let mut timers = self.timers.borrow_mut();
+            for id in self.files.timer_ids() {
+                timers.acquire(id);
+            }
+            let mut usb = self.usb.borrow_mut();
+            for id in self.files.usb_handles() {
+                usb.acquire(id);
+            }
         }
         Self {
             // The host boundary, which both processes reach. Sharing it is
@@ -1339,9 +1373,12 @@ impl<'a, S: Store, M: Machine> Kernel<'a, S, M> {
             // The same program, until the child execs.
             executable: self.executable.clone(),
             comm: self.comm.clone(),
-            // The working directory and the writable layer both come along,
-            // and both are *copies*: what the child writes afterwards is the
-            // child's, which is what fork means.
+            // The working directory comes along as a copy, which is what
+            // fork means for it. The writable layer is *shared*: it is the
+            // container's filesystem, not the process's, and what the child
+            // writes the parent reads — see `overlay::Shared`. The mount
+            // table itself is copied, which gives each process its own
+            // `/proc` and `/dev` to rebuild at `execve`.
             vfs: self.vfs.clone(),
             // Every open descriptor, with its flags — including
             // close-on-exec, which does not help here: cloexec clears at
@@ -1367,7 +1404,6 @@ impl<'a, S: Store, M: Machine> Kernel<'a, S, M> {
             // and not the kernel's idea of what is in it.
             vdso: self.vdso,
             timebase: self.timebase,
-            timebase_host: self.timebase_host,
             // Linux clears a child's interval timers at `fork`, and it has
             // to: an alarm is a promise about *this* process, and a copy of
             // one would fire in a process that never asked.
@@ -1380,7 +1416,10 @@ impl<'a, S: Store, M: Machine> Kernel<'a, S, M> {
             // above, once per descriptor the copied table holds.
             rings: crate::ring::Shared::clone(&self.rings),
             sockets: crate::socket::Shared::clone(&self.sockets),
+            board: crate::board::Shared::clone(&self.board),
             events: crate::eventfd::Shared::clone(&self.events),
+            timers: crate::timerfd::Shared::clone(&self.timers),
+            usb: crate::usb::Shared::clone(&self.usb),
             // Copied, and marked: a registration names a description, and
             // a description is an index into a table the child has its own
             // copy of. See [`crate::poll::Epolls`].
@@ -1478,9 +1517,9 @@ impl<'a, S: Store, M: Machine> Kernel<'a, S, M> {
             // which is what `/proc/self/exe` has to answer afterwards.
             executable: String::new(),
             comm: String::new(),
-            // The working directory, the root, and the writable layer: all
-            // properties of the process, and the process is the thing that
-            // survives.
+            // The working directory and the root, which are properties of
+            // the process, and the process is the thing that survives; and
+            // the container's writable layer, shared as it always is.
             vfs: self.vfs.clone(),
             // The same process, running a different program: `execve` does
             // not change either number, which is what makes a shell's
@@ -1497,8 +1536,9 @@ impl<'a, S: Store, M: Machine> Kernel<'a, S, M> {
             owners: self.owners.clone(),
             // A new address space has no vDSO in it yet; `exec` maps one.
             vdso: None,
-            timebase: crate::vdso::Timebase::default(),
-            timebase_host: 0,
+            // The container's timebase, which the new program's vDSO page
+            // is given as soon as it is mapped.
+            timebase: self.timebase,
             // And clears them at `execve` too, for the same reason: the
             // program that asked is gone.
             alarm: None,
@@ -1509,7 +1549,10 @@ impl<'a, S: Store, M: Machine> Kernel<'a, S, M> {
             // so must what is behind them.
             rings: crate::ring::Shared::clone(&self.rings),
             sockets: crate::socket::Shared::clone(&self.sockets),
+            board: crate::board::Shared::clone(&self.board),
             events: crate::eventfd::Shared::clone(&self.events),
+            timers: crate::timerfd::Shared::clone(&self.timers),
+            usb: crate::usb::Shared::clone(&self.usb),
             // The same process, so not inherited: `execve` keeps the
             // descriptor table it did not close, and the indices with it.
             epolls: crate::poll::Held::new(self.epolls.borrow().clone()),
@@ -2370,6 +2413,12 @@ impl<'a, S: Store, M: Machine> Kernel<'a, S, M> {
             number::GETSOCKOPT => self.getsockopt(arguments),
             number::SENDTO | number::RECVFROM => self.send_receive(number, arguments),
             number::SENDMSG | number::RECVMSG => self.send_receive_message(number, arguments),
+            // `sched_yield`: done. Linux returns at once when nothing else
+            // is runnable, and here nothing else is ever runnable *now* —
+            // the loop preempts by retired instructions, not by request, so
+            // a yield cannot move another thread's turn earlier. What it
+            // costs a spin-wait built on it is the rest of its quantum.
+            number::SCHED_YIELD => Outcome::Done(0),
             number::SCHED_GETAFFINITY => self.sched_getaffinity(arguments),
             number::SCHED_SETPARAM
             | number::SCHED_GETPARAM
@@ -2487,6 +2536,9 @@ impl<'a, S: Store, M: Machine> Kernel<'a, S, M> {
             number::EPOLL_CREATE | number::EPOLL_CREATE1 => self.epoll_create(number, arguments),
             number::EPOLL_CTL => self.epoll_control(arguments),
             number::EVENTFD2 => self.make_eventfd(arguments),
+            number::TIMERFD_CREATE => self.timerfd_create(arguments),
+            number::TIMERFD_SETTIME => self.timerfd_settime(arguments),
+            number::TIMERFD_GETTIME => self.timerfd_gettime(arguments),
             number::SELECT | number::PSELECT6 => self.select(number, arguments),
             number::CLOSE_RANGE => self.close_range(arguments),
             number::FADVISE64 => self.fadvise(arguments),
@@ -3698,7 +3750,7 @@ impl<'a, S: Store, M: Machine> Kernel<'a, S, M> {
                 return Outcome::Done(Errno::Invalid.as_result());
             }
             // Answered before this row is reached; see `write_socket`.
-            crate::fd::Backing::Socket(_) | crate::fd::Backing::Event(_) => {
+            crate::fd::Backing::Socket(_) | crate::fd::Backing::Event(_) | crate::fd::Backing::Timer(_) | crate::fd::Backing::Usb(_) => {
                 return Outcome::Done(Errno::NotSeekable.as_result());
             }
             crate::fd::Backing::Image(vnode) => {

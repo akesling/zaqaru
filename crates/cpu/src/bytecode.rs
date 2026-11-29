@@ -61,6 +61,11 @@ pub const REGISTERS: usize = 24;
 /// The first scratch register. Registers below this alias the guest file;
 /// registers from here up are the transpiler's temporaries.
 pub const SCRATCH: usize = 16;
+/// A register that always holds zero: past the twenty-four named ones, in
+/// the slot the five-bit field can still address. Nothing writes it — the
+/// transpiler never hands it out — so an absolute address is `[ZERO + disp]`
+/// in one op, rather than a constant materialised into a scratch first.
+pub const ZERO: u8 = 31;
 
 /// One decoded instruction of the bytecode.
 ///
@@ -98,7 +103,8 @@ pub enum Op {
     Mov = 6,
 
     /// The arithmetic and logical core. The right-hand side is `regs[b]`, or
-    /// the immediate when the immediate modifier is set. All record flags
+    /// the immediate — sign-extended to the op's width, as x86 extends an
+    /// `imm32` — when the immediate modifier is set. All record flags
     /// unless the no-flags modifier is set (dead-flag elimination). `Cmp`
     /// and `Test` do not write back.
     Add = 7,
@@ -244,9 +250,24 @@ pub enum Op {
     /// addressing still materialise. Can fault; `StoreX` dirties code pages.
     LoadX = 47,
     StoreX = 48,
+    /// `ExitTo` a constant: leave the trace with `rip` = the immediate. The
+    /// out-of-trace `jmp` and the fall-through off a trace's end, which
+    /// otherwise materialise the target into a scratch first — one of the
+    /// commonest op pairs a real workload dispatches. Retires as `ExitTo`.
+    ExitImm = 49,
+    /// `Load` and `LoadX` that write the whole destination, zero-extended,
+    /// rather than at the op's width — `movzx` into a 32- or 64-bit register
+    /// from memory, which is otherwise a load into a scratch and a `Widen`.
+    LoadZ = 50,
+    LoadXZ = 51,
 }
 
 impl Op {
+    /// The op's name, for a report. `None` for a byte no op uses.
+    pub fn name(byte: u8) -> String {
+        Op::from_byte(byte).map_or_else(|| format!("op{byte}"), |op| format!("{op:?}"))
+    }
+
     /// The op a raw byte encodes, or `None` for a byte no op uses — which a
     /// well-formed trace never contains, so the interpreter may treat the
     /// `None` as unreachable.
@@ -255,7 +276,7 @@ impl Op {
         // The discriminants are contiguous 0..=29, so a range check and a
         // transmute is the whole of it — the dense dispatch the format is
         // for.
-        (byte <= Op::StoreX as u8).then(|| unsafe { core::mem::transmute::<u8, Op>(byte) })
+        (byte <= Op::LoadXZ as u8).then(|| unsafe { core::mem::transmute::<u8, Op>(byte) })
     }
 }
 
@@ -329,6 +350,50 @@ fn width_of(word: Word) -> Width {
     }
 }
 
+/// The condition a fused `cmp` or `test` branches on, decided from its
+/// operands — `left`, `right` and `result` already truncated to `width` —
+/// as x86's flags would decide it. `None` for a producer or condition this
+/// does not shortcut (overflow and parity, and the other producers), which
+/// the flags record answers instead.
+#[inline(always)]
+fn decided(producer: Op, condition: Condition, width: Width, left: u64, right: u64, result: u64) -> Option<bool> {
+    let negative = |value: u64| (value >> (width.bits() - 1)) & 1 != 0;
+    let signed = |value: u64| width.sign_extend(value) as i64;
+    let left = left & width.mask();
+    let right = right & width.mask();
+    Some(match producer {
+        Op::Cmp => match condition {
+            Condition::Equal => left == right,
+            Condition::NotEqual => left != right,
+            Condition::Below => left < right,
+            Condition::AboveOrEqual => left >= right,
+            Condition::BelowOrEqual => left <= right,
+            Condition::Above => left > right,
+            Condition::Less => signed(left) < signed(right),
+            Condition::GreaterOrEqual => signed(left) >= signed(right),
+            Condition::LessOrEqual => signed(left) <= signed(right),
+            Condition::Greater => signed(left) > signed(right),
+            Condition::Sign => negative(result),
+            Condition::NoSign => !negative(result),
+            _ => return None,
+        },
+        // A logical result clears the carry and overflow, so the signed
+        // conditions are the sign alone and the unsigned ones the zero.
+        Op::Test => match condition {
+            Condition::Equal | Condition::BelowOrEqual => result == 0,
+            Condition::NotEqual | Condition::Above => result != 0,
+            Condition::Below => false,
+            Condition::AboveOrEqual => true,
+            Condition::Sign | Condition::Less => negative(result),
+            Condition::NoSign | Condition::GreaterOrEqual => !negative(result),
+            Condition::LessOrEqual => result == 0 || negative(result),
+            Condition::Greater => result != 0 && !negative(result),
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
 /// A finished trace: a flat stream of words, and the guest address each word
 /// belongs to so a fault can name the faulting instruction.
 ///
@@ -361,8 +426,10 @@ pub enum Leave {
     Exit,
     /// The trace reached a `Defer`. `rip` is the guest address of the one
     /// instruction to run through the interpreter; after it, re-enter the
-    /// trace. Carries the stream offset to resume at.
-    Defer { resume: usize },
+    /// trace. Carries the trace — by its entry, since a trace can have
+    /// jumped into another before it deferred — and the stream offset to
+    /// resume at.
+    Defer { entry: u64, resume: usize },
     /// The preemption budget ran out at a back-edge. `rip` names the next
     /// instruction.
     Preempted,
@@ -592,10 +659,12 @@ fn run_inner<'a, const SPECIALIZE: bool>(
     // Updating only at the loop header lets weval merge different PCs into a
     // runtime value, preventing dispatch specialization. These are compile-time
     // no-ops in the normal engine.
+    crate::opcount::entered();
     registers::enter::<SPECIALIZE>();
     let leave = 'execute: loop {
         registers::context::<SPECIALIZE>(pc);
         let word = word!(pc);
+        crate::opcount::record((word >> field::OP) as u8);
         let op = match Op::from_byte((word >> field::OP) as u8) {
             Some(op) => op,
             // A well-formed trace never holds a byte no op uses.
@@ -610,7 +679,7 @@ fn run_inner<'a, const SPECIALIZE: bool>(
         registers::context::<SPECIALIZE>(pc);
 
         match op {
-            Op::ExitTo => {
+            Op::ExitTo | Op::ExitImm => {
                 // A retiring `ExitTo` is a guest transfer (jmp/call/ret);
                 // a non-retiring one is a fall-through or stub exit that stands
                 // for no instruction, so it must not count. The budget is
@@ -622,7 +691,7 @@ fn run_inner<'a, const SPECIALIZE: bool>(
                 if retire {
                     spent += 1;
                 }
-                let target = regs.get(d);
+                let target = if matches!(op, Op::ExitImm) { u64::from(imm) } else { regs.get(d) };
                 if spent >= budget {
                     tcb.rip = target;
                     finish!('execute, Leave::Preempted);
@@ -703,7 +772,7 @@ fn run_inner<'a, const SPECIALIZE: bool>(
                 pc += 1;
                 registers::context::<SPECIALIZE>(pc);
                 tcb.rip = address;
-                finish!('execute, Leave::Defer { resume: pc });
+                finish!('execute, Leave::Defer { entry: trace.entry, resume: pc });
             }
             Op::Br => {
                 // The guest `jmp` retires; then, on a back-edge, the budget is
@@ -766,7 +835,7 @@ fn run_inner<'a, const SPECIALIZE: bool>(
                 let width = width_of(word);
                 let left = read!(a, width);
                 let right = if (word >> field::IMMEDIATE) & 1 != 0 {
-                    imm as u64 & width.mask()
+                    imm as i32 as i64 as u64 & width.mask()
                 } else {
                     read!(b, width)
                 };
@@ -828,10 +897,11 @@ fn run_inner<'a, const SPECIALIZE: bool>(
                     spent += 1;
                 }
             }
-            Op::Load => {
+            Op::Load | Op::LoadZ => {
                 let width = width_of(word);
                 let address = regs.get(a).wrapping_add(imm as i32 as i64 as u64);
                 match space.load(address, width) {
+                    Ok(value) if matches!(op, Op::LoadZ) => regs.set(d, value),
                     Ok(value) => write!(d, width, value),
                     Err(fault) => {
                         tcb.rip = ip!(pc - 1);
@@ -968,7 +1038,7 @@ fn run_inner<'a, const SPECIALIZE: bool>(
                 let width = width_of(word);
                 let left = read!(a, width);
                 let right = if (word >> field::IMMEDIATE) & 1 != 0 {
-                    imm as u64 & width.mask()
+                    imm as i32 as i64 as u64 & width.mask()
                 } else {
                     read!(b, width)
                 };
@@ -1031,7 +1101,7 @@ fn run_inner<'a, const SPECIALIZE: bool>(
                 let width = width_of(word);
                 let left = read!(a, width);
                 let right = if (word >> field::IMMEDIATE) & 1 != 0 {
-                    imm as u64 & width.mask()
+                    imm as i32 as i64 as u64 & width.mask()
                 } else {
                     read!(b, width)
                 };
@@ -1059,7 +1129,7 @@ fn run_inner<'a, const SPECIALIZE: bool>(
                     .expect("a four-bit condition is one of sixteen");
                 let left = read!(a, width);
                 let right = if (word >> field::IMMEDIATE) & 1 != 0 {
-                    imm as u64 & width.mask()
+                    imm as i32 as i64 as u64 & width.mask()
                 } else {
                     read!(b, width)
                 };
@@ -1091,14 +1161,23 @@ fn run_inner<'a, const SPECIALIZE: bool>(
                     Op::Inc | Op::Dec => 1,
                     _ => right,
                 };
-                let mut evaluated = flags.snapshot();
-                evaluated.record(rule, width, left, record_right, result);
-                let holds = condition.holds(&evaluated);
+                // A compare or a test whose flags die at the branch: the
+                // condition straight from the operands, without the record —
+                // most of what a `cmp`/`jcc` costs is building flags nobody
+                // else reads.
+                let holds = match (live_after, decided(producer, condition, width, left, right, result)) {
+                    (false, Some(holds)) => holds,
+                    _ => {
+                        let mut evaluated = flags.snapshot();
+                        evaluated.record(rule, width, left, record_right, result);
+                        if live_after {
+                            flags.replace(evaluated);
+                        }
+                        condition.holds(&evaluated)
+                    }
+                };
                 if writes_back {
                     write!(d, width, result);
-                }
-                if live_after {
-                    flags.replace(evaluated);
                 }
                 // Two guest instructions — the producer and the branch.
                 spent += 2;
@@ -1119,7 +1198,7 @@ fn run_inner<'a, const SPECIALIZE: bool>(
                 // and it did not retire, so re-interpreting it is exact.
                 if divisor == 0 {
                     tcb.rip = ip!(pc - 1);
-                    finish!('execute, Leave::Defer { resume: pc });
+                    finish!('execute, Leave::Defer { entry: trace.entry, resume: pc });
                 }
                 let bits = u64::from(width.bits());
                 let low = regs.get(0) & width.mask(); // RAX
@@ -1148,7 +1227,7 @@ fn run_inner<'a, const SPECIALIZE: bool>(
                 };
                 if overflows {
                     tcb.rip = ip!(pc - 1);
-                    finish!('execute, Leave::Defer { resume: pc });
+                    finish!('execute, Leave::Defer { entry: trace.entry, resume: pc });
                 }
                 write!(0, width, width.truncate(quotient as u64)); // RAX = quotient
                 write!(2, width, width.truncate(remainder as u64)); // RDX = remainder
@@ -1249,7 +1328,7 @@ fn run_inner<'a, const SPECIALIZE: bool>(
                 }
                 break_on_dirty!('execute);
             }
-            Op::LoadX => {
+            Op::LoadX | Op::LoadXZ => {
                 let width = width_of(word);
                 let scale = 1u64 << ((word >> field::CONDITION) & 0b11);
                 let address = regs
@@ -1257,6 +1336,7 @@ fn run_inner<'a, const SPECIALIZE: bool>(
                     .wrapping_add(regs.get(b).wrapping_mul(scale))
                     .wrapping_add(imm as i32 as i64 as u64);
                 match space.load(address, width) {
+                    Ok(value) if matches!(op, Op::LoadXZ) => regs.set(d, value),
                     Ok(value) => write!(d, width, value),
                     Err(fault) => {
                         tcb.rip = ip!(pc - 1);

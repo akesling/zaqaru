@@ -38,7 +38,7 @@ use super::System;
 macro_rules! interface {
     ($disassembly:literal) => {
         concat!(
-            r#"{"name":"zaqaru-container","version":"0.1.0","serialization":"application/json","paths":{"statistics":{"read":"instructions retired and accelerated, blocks decoded, the current pid"},"processes":{"read":"every process — pid, parent, the path it was started from and its comm — and its threads, with what each is parked on"},"processes/{pid}/threads/{tid}/registers":{"read":"the general registers, rip, the segment base and the flags of one thread"},"processes/{pid}/maps":{"read":"the process's memory map, as /proc/self/maps renders it"},"processes/{pid}/descriptors":{"read":"the process's open descriptors, each with the path it was opened by"},"processes/{pid}/files/{path}":{"read":"the process's view of the filesystem at a path: a directory's entries, a file's contents, a symlink's target"},"net":{"read":"every socket in the container: listeners, connections and what is queued each way, and which processes hold each"},"processes/{pid}/memory/{address}/{length}":{"read":"up to 4096 bytes of the running process's memory, hex"},"processes/{pid}/mapped":{"read":"the pages the process can reach, as [start, end) runs"},"cache":{"read":"the running process's block cache"},"layout":{"read":"where the guest block is in linear memory"},"caches":{"read":"what the kernel keeps that a snapshot need not: decompressed files, decoded blocks, pooled page buffers"},"caches/blocks":{"read":"every process's block cache: live blocks and bytes","write":"`flush`: throw every block cache away, zeroing what is freed"},"caches/decompressed":{"read":"every decompressed file's buffer: address and length","write":"`refill`: decompress every cached file again into its buffer"},"caches/pool":{"read":"pooled page buffers","write":"`zero`: zero the pooled buffers"},"meta/":{"read":"which paths are readable"}"#,
+            r#"{"name":"zaqaru-container","version":"0.1.0","serialization":"application/json","paths":{"statistics":{"read":"instructions retired and accelerated, blocks decoded, the current pid"},"processes":{"read":"every process — pid, parent, the path it was started from and its comm — and its threads, with what each is parked on"},"processes/{pid}/threads/{tid}/registers":{"read":"the general registers, rip, the segment base and the flags of one thread"},"processes/{pid}/maps":{"read":"the process's memory map, as /proc/self/maps renders it"},"processes/{pid}/descriptors":{"read":"the process's open descriptors, each with the path it was opened by"},"processes/{pid}/files/{path}":{"read":"the process's view of the filesystem at a path: a directory's entries, a file's contents, a symlink's target"},"net":{"read":"every socket in the container: listeners, connections and what is queued each way, and which processes hold each"},"board":{"read":"the board on the container's bench, if the image asked for one: running or halted, simulated time, the LED, faults, exceptions taken, and the core's registers"},"board/trace/{since}/{channels}":{"read":"what has crossed the board's pins and buses — pin levels, I2C and SPI transactions, USART bytes, Ethernet frames — from a record on, on the channels asked for (PB0,I2C2,SPI3,USART1,ETH)"},"board/memory/{address}/{length}":{"read":"up to 4096 bytes of the board's memory — RAM, flash, peripheral registers — as a debugger reads them, hex"},"board/why/{address}":{"read":"where the value at a board address (or in a core register, r0–r12) came from, while it is being followed: each copy back to the read of a peripheral's data register, and the trace record of the byte — or, following everything, to what held it before the window and the write that put it there"},"board/derive/{address}":{"read":"following everything, how the value at a board address (or in a core register, r0–r12, or of a node of the window's history, n and its number) was made, as a tree: each store, copy, merge — with the instruction's operation and what it came to — and lookup, down to where each part came into the window, a count or a sum folded into how many times the same code made it of itself"},"board/reached":{"read":"following bytes forward, the runs of the board's memory holding something made of them, each with what it is and the code that last stored there"},"board/influences/{address}":{"read":"following everything, where the value at a board address came from and everything else it depended on: what arithmetic merged into it, what chose which entry it was looked up at, each where it came into the window"},"board/makers/{address}/{length}":{"read":"following everything, the code that made each byte of a run of the board's memory — the last that stored it other than to move it — as runs of bytes by maker"},"board/tagged":{"read":"while values are being followed, the runs of the board's memory that hold values that came in from outside, with where each is and the read it came from"},"board/watch":{"write":"`range BASE LENGTH`: log every write to that part of the board's RAM from this instant; `audit`: count which code writes which word everywhere; `both BASE LENGTH`; `off`"},"board/writers/{owner}":{"read":"the code that last wrote each word of the RAM of the kernel or of a task: each writer's source line, how many words it holds, its latest, and the runs of them"},"board/watched":{"read":"every write logged to the range being watched, oldest first, with the code and source line of each writer"},"board/audit":{"read":"since the audit began, each static and stack with the code that wrote it, and the code that wrote on from one into the next"},"board/provenance":{"write":"`on`: follow where the board's values go from this instant; `everything FROM`: follow every value from the board's time FROM, in picoseconds, each history ending where it came into the window — held since before, and the write that put it there; `forward FROM ADDRESS LENGTH`: follow those bytes forward from FROM, and whatever is made of them; `off`: stop"},"board/tasks":{"read":"the board's memory as its Hubris archive lays it out: the kernel and each task, with its sections, its stack and how many symbols it has"},"board/whatis/{address}":{"read":"what an address of the board's is: the memory or peripheral it is in, whose it is and which part — code, data, stack — and the function or static it falls in"},"board/writes/{since}/{cell}":{"read":"which cells of so many bytes of the board's RAMs were written at or since a stamp — the board's time in microseconds, plus one — and when each last was; the cells made larger, if need be, to be at most 65536"},"board/writes/{since}/{cell}/{address}/{length}":{"read":"the same, for part of one RAM, its cells numbered from the address"},"board/written/{address}/{length}":{"read":"when each word of the board's RAM from an address was last written, and the code, the probe or the DMA that wrote it"},"board/symbols/{owner}":{"read":"the statics in the RAM of the kernel or of a task, by name, from the board's archive"},"board/display/{since}":{"read":"what the panel on the board's LTDC shows, if it has been shown a frame since the count asked with: its size, and its pixels in base64, as palette indices and a palette or as RGB"},"board/scanned":{"read":"the memory the board's display controller scans out: each layer's frame address, a line's pitch, its width and height in pixels, its format, and its colour lookup table"},"board/source/{pc}":{"read":"whose code an address of the board's is, and the function, file and line it came from, with every call inlined into it, from the archive's DWARF"},"board/typed/{owner}":{"read":"the statics in the RAM of the kernel or of a task, each with its type, and every type they are made of, from the archive's DWARF"},"board/types/{owner}/{ids}":{"read":"types of the kernel's or a task's DWARF by number, comma-separated, and every type they are made of"},"board/stack/{owner}":{"read":"the stack of the kernel or of a task stepped back from where it is stopped, frame by frame: each frame's code and source line, and its variables with their bytes and types"},"board/file/{path}":{"read":"a source file the archive's DWARF names, as the build kept it beside the archive"},"board/uses/{name}/{line}/{file}":{"read":"where a function or static, declared at a file and line, is called, inlined or has its address taken, as the code made of it says, kernel and tasks: each place's line and function"},"board/references/{name}":{"read":"where a name is used in the board's code, kernel and tasks: each file, and each line with the name in it as code, not in a comment or a string"},"board/index":{"read":"every function, static, type, constant and macro of the board's code, kernel and tasks, with the file and line it was defined at: from the DWARF, and from the source the build kept for what the DWARF leaves out"},"board/digest/{which}":{"read":"`memory`: a digest of each of the board's RAMs and its flash, and where the board stands, to tell two runs of it apart"},"usb":{"read":"the USB devices the container's programs can open — the board's probe and any the host granted — with what each has carried and its latest transfers"},"processes/{pid}/memory/{address}/{length}":{"read":"up to 4096 bytes of the running process's memory, hex"},"processes/{pid}/mapped":{"read":"the pages the process can reach, as [start, end) runs"},"cache":{"read":"the running process's block cache"},"layout":{"read":"where the guest block and the program region below the module's data are in linear memory, and the ranges the kernel never writes again"},"caches":{"read":"what the kernel keeps that a snapshot need not: decompressed files, decoded blocks, pooled page buffers"},"caches/blocks":{"read":"every process's block cache: live blocks and bytes","write":"`flush`: throw every block cache away, zeroing what is freed"},"caches/decompressed":{"read":"every decompressed file's buffer: address and length","write":"`refill`: decompress every cached file again into its buffer"},"caches/pool":{"read":"pooled page buffers","write":"`zero`: zero the pooled buffers"},"meta/":{"read":"which paths are readable"}"#,
             $disassembly,
             "}}"
         )
@@ -127,6 +127,151 @@ impl<'a, S: Store + Clone> System<'a, S> {
                 self.files(index, rest)
             }
             ["net"] => Ok(self.net()),
+            // The board is container state, so any process's kernel holds
+            // it; without one there is nothing here to read.
+            ["board"] => match &*self.containers[self.current].process.kernel.board.borrow() {
+                crate::board::Slot::Present(board) => Ok(board.json()),
+                _ => Err(Refusal::NotFound),
+            },
+            // What has crossed the board's pins and buses, from a record on
+            // (or the last so many, negative), on the channels asked for.
+            ["board", "trace", since, channels @ ..] => {
+                let since = since.parse().ok().ok_or(Refusal::NotFound)?;
+                let channels: Vec<&str> =
+                    channels.first().map(|c| c.split(',').filter(|c| !c.is_empty()).collect()).unwrap_or_default();
+                match &*self.containers[self.current].process.kernel.board.borrow() {
+                    crate::board::Slot::Present(board) => Ok(board.trace_json(since, &channels)),
+                    _ => Err(Refusal::NotFound),
+                }
+            }
+            // The board's memory as a debugger reads it, and a digest of all
+            // of it (`memory`: each RAM and the flash) to tell runs apart.
+            ["board", "memory", address, length] => {
+                let address = number(address).ok_or(Refusal::NotFound)?;
+                let length = number(length).ok_or(Refusal::NotFound)?;
+                match &*self.containers[self.current].process.kernel.board.borrow() {
+                    crate::board::Slot::Present(board) => Ok(board.memory_json(address as u32, length as u32)),
+                    _ => Err(Refusal::NotFound),
+                }
+            }
+            // What the panel on the board's LTDC shows, if it has been shown
+            // a frame since the count asked with.
+            ["board", "scanned"] => match &*self.containers[self.current].process.kernel.board.borrow() {
+                crate::board::Slot::Present(board) => Ok(board.scanned_json()),
+                _ => Err(Refusal::NotFound),
+            },
+            ["board", "display", since] => {
+                let since = number(since).ok_or(Refusal::NotFound)?;
+                match &*self.containers[self.current].process.kernel.board.borrow() {
+                    crate::board::Slot::Present(board) => Ok(board.display_json(since)),
+                    _ => Err(Refusal::NotFound),
+                }
+            }
+            // What the board's memory is: its tasks' layout, and what one
+            // address is, from the board's Hubris archive and the chip's
+            // memory map.
+            // When each cell of the board's RAMs was last written, those
+            // written since a stamp.
+            ["board", "writes", since, cell] => {
+                let since = number(since).ok_or(Refusal::NotFound)?;
+                let cell = number32(cell)?;
+                match &*self.containers[self.current].process.kernel.board.borrow() {
+                    crate::board::Slot::Present(board) => Ok(board.writes_json(since, cell)),
+                    _ => Err(Refusal::NotFound),
+                }
+            }
+            ["board", "writes", since, cell, base, length] => {
+                let since = number(since).ok_or(Refusal::NotFound)?;
+                let (cell, base, length) = (number32(cell)?, number32(base)?, number32(length)?);
+                match &*self.containers[self.current].process.kernel.board.borrow() {
+                    crate::board::Slot::Present(board) => Ok(board.writes_in_json(since, cell, base, length)),
+                    _ => Err(Refusal::NotFound),
+                }
+            }
+            ["board", "uses", name, line, rest @ ..] if !rest.is_empty() => {
+                let kernel = &self.containers[self.current].process.kernel;
+                let slot = kernel.board.borrow();
+                let crate::board::Slot::Present(board) = &*slot else { return Err(Refusal::NotFound) };
+                let read = |path: &[u8]| kernel.read_file(path);
+                let map = board.memory_map(read);
+                let line = number32(line)?;
+                // The file as the line tables name it: absolute, or not.
+                let file = rest.join("/");
+                board.uses_json(name, line, &file, map.as_deref(), &read).ok_or(Refusal::NotFound)
+            }
+            ["board", "file", rest @ ..] if !rest.is_empty() => {
+                let kernel = &self.containers[self.current].process.kernel;
+                let slot = kernel.board.borrow();
+                let crate::board::Slot::Present(board) = &*slot else { return Err(Refusal::NotFound) };
+                let path = rest.join("/");
+                let text = board.source_file(&path, &|path: &[u8]| kernel.read_file(path)).ok_or(Refusal::NotFound)?;
+                Ok(format!(r#"{{"path":{},"text":{}}}"#, quoted(&format!("/{path}")), quoted(&String::from_utf8_lossy(&text))))
+            }
+            ["board", "tasks"]
+            | ["board", "whatis", _]
+            | ["board", "makers", _, _]
+            | ["board", "influences", _]
+            | ["board", "why", _]
+            | ["board", "derive", _]
+            | ["board", "tagged"]
+            | ["board", "reached"]
+            | ["board", "symbols", _]
+            | ["board", "written", _, _]
+            | ["board", "source", _]
+            | ["board", "typed", _]
+            | ["board", "index"]
+            | ["board", "references", _]
+            | ["board", "types", _, _]
+            | ["board", "stack", _]
+            | ["board", "writers", _]
+            | ["board", "watched"]
+            | ["board", "audit"] => {
+                let kernel = &self.containers[self.current].process.kernel;
+                let slot = kernel.board.borrow();
+                let crate::board::Slot::Present(board) = &*slot else { return Err(Refusal::NotFound) };
+                let read = |path: &[u8]| kernel.read_file(path);
+                let map = board.memory_map(read);
+                match parts.as_slice() {
+                    [_, "whatis", address] => {
+                        let address = number(address).ok_or(Refusal::NotFound)?;
+                        Ok(board.whatis_json(address as u32, map.as_deref()))
+                    }
+                    [_, "why", subject] => {
+                        let subject = crate::board::Subject::parse(subject, number).ok_or(Refusal::NotFound)?;
+                        Ok(board.why_json(subject, map.as_deref(), &read))
+                    }
+                    [_, "derive", subject] => {
+                        let node = subject.strip_prefix('n').and_then(|n| n.parse::<u32>().ok());
+                        let subject = if node.is_some() { None } else { Some(crate::board::Subject::parse(subject, number).ok_or(Refusal::NotFound)?) };
+                        Ok(board.derive_json(subject, node, map.as_deref(), &read))
+                    }
+                    [_, "makers", address, length] => Ok(board.makers_json(number32(address)?, number32(length)?, map.as_deref(), &read)),
+                    [_, "influences", subject] => {
+                        let subject = crate::board::Subject::parse(subject, number).ok_or(Refusal::NotFound)?;
+                        Ok(board.influences_json(subject, map.as_deref(), &read))
+                    }
+                    [_, "tagged"] => Ok(board.tagged_json(200, map.as_deref())),
+                    [_, "reached"] => Ok(board.reached_json(400, map.as_deref(), &read)),
+                    [_, "symbols", owner] => board.symbols_json(owner, map.as_deref()).ok_or(Refusal::NotFound),
+                    [_, "written", address, length] => Ok(board.written_json(number32(address)?, number32(length)?, map.as_deref(), &read)),
+                    [_, "source", pc] => Ok(board.source_json(number32(pc)?, map.as_deref(), &read)),
+                    [_, "typed", owner] => board.typed_json(owner, map.as_deref(), &read).ok_or(Refusal::NotFound),
+                    [_, "index"] => board.index_json(map.as_deref(), &read).map(|json| json.to_string()).ok_or(Refusal::NotFound),
+                    [_, "references", name] => board.references_json(name, 400, map.as_deref(), &read).ok_or(Refusal::NotFound),
+                    [_, "types", owner, ids] => board.types_json(owner, ids, &read).ok_or(Refusal::NotFound),
+                    [_, "stack", owner] => board.stack_json(owner, map.as_deref(), &read).ok_or(Refusal::NotFound),
+                    [_, "writers", owner] => board.writers_json(owner, map.as_deref(), &read).ok_or(Refusal::NotFound),
+                    [_, "watched"] => Ok(board.watched_json(map.as_deref(), &read)),
+                    [_, "audit"] => Ok(board.audit_json(map.as_deref(), &read)),
+                    _ => Ok(board.tasks_json(map.as_deref())),
+                }
+            }
+            ["board", "digest", "memory"] => match &*self.containers[self.current].process.kernel.board.borrow() {
+                crate::board::Slot::Present(board) => Ok(board.digest_json()),
+                _ => Err(Refusal::NotFound),
+            },
+            // The USB devices, which are container state for the same reason.
+            ["usb"] => Ok(self.containers[self.current].process.kernel.usb.borrow().json()),
             ["processes", pid, "threads", tid, "registers"] => {
                 let (index, position) = self.thread_index(pid, tid)?;
                 Ok(registers(&self.containers[index].process.kernel.machine.threads.all()[position].tcb))
@@ -175,7 +320,17 @@ impl<'a, S: Store + Clone> System<'a, S> {
             ["layout"] => {
                 let start = self.current().kernel.machine.guest_base();
                 let end = start.saturating_add(crate::syscall::GUEST_ADDRESS_SPACE);
-                Ok(format!(r#"{{"guest_block":{{"start":"{start:#x}","end":"{end:#x}"}}}}"#))
+                let mut out = format!(r#"{{"guest_block":{{"start":"{start:#x}","end":"{end:#x}"}},"#);
+                if let Some((low, high)) = crate::image::program_region() {
+                    let _ = write!(out, r#""program_region":{{"start":"{low:#x}","end":"{high:#x}"}},"#);
+                }
+                out.push_str(r#""frozen":["#);
+                for (index, (address, length)) in crate::image::frozen().into_iter().enumerate() {
+                    let comma = if index == 0 { "" } else { "," };
+                    let _ = write!(out, r#"{comma}{{"start":"{address:#x}","end":"{:#x}"}}"#, address + length);
+                }
+                out.push_str("]}");
+                Ok(out)
             }
             ["caches"] => {
                 let files = crate::image::decompressed_cache();
@@ -215,7 +370,7 @@ impl<'a, S: Store + Clone> System<'a, S> {
                 ))
             }
             ["meta"] | ["meta", ..] => Ok(String::from(
-                r#"{"paths":{"statistics":{"readable":true,"writable":false},"processes":{"readable":true,"writable":false},"processes/{pid}/threads/{tid}/registers":{"readable":true,"writable":false},"processes/{pid}/threads/{tid}/disassembly":{"readable":true,"writable":false},"processes/{pid}/maps":{"readable":true,"writable":false},"processes/{pid}/descriptors":{"readable":true,"writable":false},"processes/{pid}/files/{path}":{"readable":true,"writable":false},"net":{"readable":true,"writable":false},"processes/{pid}/memory/{address}/{length}":{"readable":true,"writable":false},"processes/{pid}/mapped":{"readable":true,"writable":false},"cache":{"readable":true,"writable":false},"layout":{"readable":true,"writable":false},"caches":{"readable":true,"writable":false},"caches/decompressed":{"readable":true,"writable":true},"caches/blocks":{"readable":true,"writable":true},"caches/pool":{"readable":true,"writable":true}}}"#,
+                r#"{"paths":{"statistics":{"readable":true,"writable":false},"processes":{"readable":true,"writable":false},"processes/{pid}/threads/{tid}/registers":{"readable":true,"writable":false},"processes/{pid}/threads/{tid}/disassembly":{"readable":true,"writable":false},"processes/{pid}/maps":{"readable":true,"writable":false},"processes/{pid}/descriptors":{"readable":true,"writable":false},"processes/{pid}/files/{path}":{"readable":true,"writable":false},"net":{"readable":true,"writable":false},"board":{"readable":true,"writable":false},"board/trace/{since}/{channels}":{"readable":true,"writable":false},"board/memory/{address}/{length}":{"readable":true,"writable":false},"board/why/{address}":{"readable":true,"writable":false},"board/derive/{address}":{"readable":true,"writable":false},"board/provenance":{"readable":false,"writable":true},"board/watch":{"readable":false,"writable":true},"board/writers/{owner}":{"readable":true,"writable":false},"board/watched":{"readable":true,"writable":false},"board/audit":{"readable":true,"writable":false},"board/tagged":{"readable":true,"writable":false},"board/makers/{address}/{length}":{"readable":true,"writable":false},"board/influences/{address}":{"readable":true,"writable":false},"board/reached":{"readable":true,"writable":false},"board/tasks":{"readable":true,"writable":false},"board/whatis/{address}":{"readable":true,"writable":false},"board/writes/{since}/{cell}":{"readable":true,"writable":false},"board/writes/{since}/{cell}/{address}/{length}":{"readable":true,"writable":false},"board/written/{address}/{length}":{"readable":true,"writable":false},"board/symbols/{owner}":{"readable":true,"writable":false},"board/display/{since}":{"readable":true,"writable":false},"board/scanned":{"readable":true,"writable":false},"board/source/{pc}":{"readable":true,"writable":false},"board/typed/{owner}":{"readable":true,"writable":false},"board/types/{owner}/{ids}":{"readable":true,"writable":false},"board/stack/{owner}":{"readable":true,"writable":false},"board/file/{path}":{"readable":true,"writable":false},"board/index":{"readable":true,"writable":false},"board/references/{name}":{"readable":true,"writable":false},"board/uses/{name}/{line}/{file}":{"readable":true,"writable":false},"board/digest/{which}":{"readable":true,"writable":false},"usb":{"readable":true,"writable":false},"processes/{pid}/memory/{address}/{length}":{"readable":true,"writable":false},"processes/{pid}/mapped":{"readable":true,"writable":false},"cache":{"readable":true,"writable":false},"layout":{"readable":true,"writable":false},"caches":{"readable":true,"writable":false},"caches/decompressed":{"readable":true,"writable":true},"caches/blocks":{"readable":true,"writable":true},"caches/pool":{"readable":true,"writable":true}}}"#,
             )),
             _ => Err(Refusal::NotFound),
         }
@@ -231,6 +386,38 @@ impl<'a, S: Store + Clone> System<'a, S> {
                 Ok((files, bytes)) => Ok(format!(r#"{{"files":{files},"bytes":{bytes}}}"#)),
                 Err(why) => Err(Refusal::Unavailable(format!("refilling the decompressed files failed: {why:?}"))),
             },
+            // Following where the board's values go, from this instant: a
+            // seek turns it on in the container it re-executes, never the
+            // live one.
+            // Watching writes, likewise only in a container a seek
+            // re-executes: see `board::watch`.
+            (["board", "watch"], how) => {
+                let kernel = &self.containers[self.current].process.kernel;
+                let mut slot = kernel.board.borrow_mut();
+                let crate::board::Slot::Present(board) = &mut *slot else { return Err(Refusal::NotFound) };
+                board.watch(how).map_err(Refusal::Unavailable)
+            }
+            (["board", "provenance"], on @ ("on" | "off")) => {
+                let kernel = &self.containers[self.current].process.kernel;
+                let mut slot = kernel.board.borrow_mut();
+                let crate::board::Slot::Present(board) = &mut *slot else { return Err(Refusal::NotFound) };
+                Ok(board.follow_values(on == "on"))
+            }
+            (["board", "provenance"], how) if how.starts_with("forward ") => {
+                let numbers: Vec<u64> = how["forward ".len()..].split_whitespace().filter_map(|n| n.parse().ok()).collect();
+                let [from, address, length] = numbers[..] else { return Err(Refusal::Unavailable(format!("not `forward FROM ADDRESS LENGTH`: {how}"))) };
+                let kernel = &self.containers[self.current].process.kernel;
+                let mut slot = kernel.board.borrow_mut();
+                let crate::board::Slot::Present(board) = &mut *slot else { return Err(Refusal::NotFound) };
+                Ok(board.follow_forward_from(from, address as u32, length.min(4096) as u32))
+            }
+            (["board", "provenance"], how) if how.starts_with("everything ") => {
+                let from: u64 = how["everything ".len()..].trim().parse().map_err(|_| Refusal::Unavailable(format!("not a time: {how}")))?;
+                let kernel = &self.containers[self.current].process.kernel;
+                let mut slot = kernel.board.borrow_mut();
+                let crate::board::Slot::Present(board) = &mut *slot else { return Err(Refusal::NotFound) };
+                Ok(board.follow_everything_from(from))
+            }
             (["caches", "pool"], "zero") => Ok(format!(r#"{{"pages":{}}}"#, crate::resident::zero_pool())),
             (["caches", "blocks"], "flush") => {
                 let (live, bytes) = self.blocks_held();
@@ -561,6 +748,12 @@ enum Refusal {
 }
 
 /// A number in a path: hex with `0x`, or decimal.
+/// A number in a path that is a board's address, length or size: one that
+/// does not fit in 32 bits names nothing.
+fn number32(text: &str) -> Result<u32, Refusal> {
+    number(text).and_then(|n| u32::try_from(n).ok()).ok_or(Refusal::NotFound)
+}
+
 fn number(text: &str) -> Option<u64> {
     match text.strip_prefix("0x") {
         Some(hex) => u64::from_str_radix(hex, 16).ok(),

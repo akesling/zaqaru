@@ -173,6 +173,7 @@ fn fused_flags_live_after(
 }
 
 /// A fused producer's right-hand side.
+#[derive(Clone, Copy)]
 enum Rhs {
     Register(u8),
     Immediate(u64),
@@ -416,9 +417,31 @@ impl Emitter {
             Source::Immediate(target) => target,
             _ => return false,
         };
-        let Some((producer_op, width, dest, rhs)) = fusible_producer(producer_quick, producer)
-        else {
-            return false;
+        let (producer_op, width, dest, rhs) = match fusible_producer(producer_quick, producer) {
+            Some(fused) => fused,
+            // `cmp`/`test` against memory: the operand loaded into a scratch
+            // (an op that retires nothing, tagged with the compare's address
+            // so a fault names it), and the compare fused with the branch as
+            // for registers — two dispatches where it took three. Only these
+            // two, which write nothing back.
+            None => match memory_compare(producer_quick) {
+                Some((op, width, memory_left, other)) => {
+                    if let Rhs::Immediate(value) = other
+                        && !fits_immediate(width, value)
+                    {
+                        return false;
+                    }
+                    let Some(loaded) = self.emit_scratch_load(producer_quick, width) else {
+                        return false;
+                    };
+                    match (memory_left, other) {
+                        (true, other) => (op, width, loaded, other),
+                        (false, Rhs::Register(left)) => (op, width, left, Rhs::Register(loaded)),
+                        _ => unreachable!("memory_compare puts an immediate only on the right"),
+                    }
+                }
+                None => return false,
+            },
         };
         let (immediate, b, imm) = match rhs {
             Rhs::Register(number) => (false, number, 0u32),
@@ -569,8 +592,13 @@ impl Emitter {
         self.push(encode(Op::ExitTo, register, 0, 0, Width::Qword, false, false, retire, 0, 0));
     }
 
-    /// Leaves the trace with `rip` set to a constant guest address.
+    /// Leaves the trace with `rip` set to a constant guest address: in one
+    /// op when it fits the immediate, as every address in the module does.
     fn exit_to_address(&mut self, address: u64, retire: bool) {
+        if let Ok(address) = u32::try_from(address) {
+            self.push(encode(Op::ExitImm, 0, 0, 0, Width::Qword, false, false, retire, 0, address));
+            return;
+        }
         let target = self.temp();
         self.li(target, address, false);
         self.exit_to_register(target, retire);
@@ -590,9 +618,12 @@ impl Emitter {
     /// base or index that is not a full register — so the caller defers.
     fn address(&mut self, quick: &Quick) -> Option<(u8, i32)> {
         match quick.address {
+            // A fixed (absolute or `%rip`-relative) address the displacement
+            // can carry: `[ZERO + at]`, no scratch.
+            Address::Fixed(at) if !quick.segmented && i32::try_from(at).is_ok() => Some((super::ZERO, at as i32)),
             Address::Fixed(at) if !quick.segmented => {
-                // A fixed (absolute or `%rip`-relative) address: materialise
-                // it into a scratch and load from `[scratch + 0]`.
+                // One the displacement cannot: materialise it into a scratch
+                // and load from `[scratch + 0]`.
                 let base = self.temp();
                 self.li(base, at, false);
                 Some((base, 0))
@@ -623,6 +654,29 @@ impl Emitter {
                     return Some((base.number, disp));
                 }
 
+                // Base, index and a displacement that fits: one `Lea` — the
+                // op computes all three — where the general case below takes
+                // a constant, an add and a `Lea`.
+                let log = match scale {
+                    1 => Some(0),
+                    2 => Some(1),
+                    4 => Some(2),
+                    8 => Some(3),
+                    _ => None,
+                };
+                if let (Ok(disp), Some(log)) = (i32::try_from(displacement as i64), log) {
+                    let base = base_slice.map_or(super::ZERO, |base| base.number);
+                    if index_slice.is_none() && !quick.segmented {
+                        return Some((base, disp));
+                    }
+                    let target = self.temp();
+                    let index = index_slice.map_or(super::ZERO, |index| index.number);
+                    self.push(encode(Op::Lea, target, base, index, Width::Qword, false, false, false, log, disp as u32));
+                    if quick.segmented {
+                        self.add_fs(target);
+                    }
+                    return Some((target, 0));
+                }
                 let target = self.temp();
                 self.li(target, displacement, false);
                 if let Some(base) = base_slice {
@@ -792,19 +846,46 @@ impl Emitter {
     }
 
     fn emit_lea(&mut self, quick: &Quick) -> Option<()> {
+        // A 16-bit `lea` merges into the register's low half, which the
+        // interpreter has and this does not.
+        if quick.width == Width::Word {
+            return None;
+        }
+        // A 32-bit `lea` is the low half of the sum, zero-extended: the
+        // carry out of bit 31 that the 64-bit sum below keeps is exactly
+        // what `lea 0x1fff126c(%rsi), %eax` drops, and a jump-table index
+        // computed that way lands four gigabytes past its table.
+        let narrow = quick.width == Width::Dword;
         let dst = self.register(quick.destination)?;
-        let (base, disp) = self.address(quick)?;
-        if disp == 0 {
-            self.push(encode(Op::Mov, dst.number, base, 0, quick.width, false, false, true, 0, 0));
+        // The whole sum, straight into the destination, in one op — `Lea`
+        // computes base + index * scale + displacement, with the zero
+        // register standing in for a base or an index the operand has not.
+        if let Address::Computed { displacement, base, index, scale, narrow: false } = quick.address
+            && !quick.segmented
+            && let Ok(disp) = i32::try_from(displacement as i64)
+            && let Some(log) = match scale {
+                1 => Some(0),
+                2 => Some(1),
+                4 => Some(2),
+                8 => Some(3),
+                _ => None,
+            }
+            && let (Some(base), Some(index)) = (full_register(base), full_register(index))
+        {
+            let base = base.map_or(super::ZERO, |base| base.number);
+            let index = index.map_or(super::ZERO, |index| index.number);
+            self.push(encode(Op::Lea, dst.number, base, index, Width::Qword, false, false, !narrow, log, disp as u32));
         } else {
-            // `regs[dst] = regs[base] + sign_extend(disp)`. There is no zero
-            // register to feed `Lea`'s index, so the displacement — which is
-            // signed, and would be zero-extended by an immediate `Add` — is
-            // materialised full-width and added. (`Add` with the no-flags
-            // modifier, since `lea` touches no flags.)
-            let scratch = self.temp();
-            self.li(scratch, disp as i64 as u64, false);
-            self.push(encode(Op::Add, dst.number, base, scratch, quick.width, false, true, true, 0, 0));
+            let (base, disp) = self.address(quick)?;
+            if disp == 0 {
+                self.push(encode(Op::Mov, dst.number, base, 0, Width::Qword, false, false, !narrow, 0, 0));
+            } else {
+                // `regs[dst] = regs[base] + sign_extend(disp)`.
+                self.push(encode(Op::Lea, dst.number, base, super::ZERO, Width::Qword, false, false, !narrow, 0, disp as u32));
+            }
+        }
+        if narrow {
+            self.push(encode(Op::Narrow, dst.number, dst.number, 0, Width::Qword, false, true, true, 0, 0));
         }
         Some(())
     }
@@ -993,6 +1074,18 @@ impl Emitter {
         match quick.source {
             Source::Register(slice) if !slice.high_byte => {
                 self.push(encode(op, dst.number, slice.number, 0, quick.width, false, false, true, source_class, 0));
+                Some(())
+            }
+            // `movzx` into a 32- or 64-bit register: the load itself, at the
+            // source width, writing the whole destination zero-extended —
+            // which is what both widths of destination mean by it.
+            Source::Memory if op == Op::Widen && matches!(quick.width, Width::Dword | Width::Qword) => {
+                if let Some((base, index, scale, disp)) = indexed_address(quick) {
+                    self.push(encode(Op::LoadXZ, dst.number, base, index, quick.source_width, false, false, true, scale, disp as u32));
+                } else {
+                    let (base, disp) = self.address(quick)?;
+                    self.push(encode(Op::LoadZ, dst.number, base, 0, quick.source_width, false, false, true, 0, disp as u32));
+                }
                 Some(())
             }
             Source::Memory => {
@@ -1477,6 +1570,28 @@ impl Emitter {
 /// pair — into its `FusedBranch` op-code, width, destination register, and
 /// right-hand side, or `None` when it cannot fuse (a memory operand, a
 /// high-byte register, or an op that is not a fusible flag producer).
+/// A `cmp` or `test` with one memory operand, which fuses with its branch
+/// once the operand is loaded: the op, the width, whether the memory is the
+/// left operand, and the other operand. An immediate only ever stands on
+/// the right, as x86 encodes it.
+fn memory_compare(quick: &Quick) -> Option<(Op, Width, bool, Rhs)> {
+    let op = match quick.op {
+        quick::Op::Cmp => Op::Cmp,
+        quick::Op::Test => Op::Test,
+        _ => return None,
+    };
+    let register = |source: Source| match source {
+        Source::Register(slice) if !slice.high_byte => Some(Rhs::Register(slice.number)),
+        _ => None,
+    };
+    match (quick.destination, quick.source) {
+        (Source::Memory, Source::Immediate(value)) => Some((op, quick.width, true, Rhs::Immediate(value))),
+        (Source::Memory, source) => Some((op, quick.width, true, register(source)?)),
+        (destination, Source::Memory) => Some((op, quick.width, false, register(destination)?)),
+        _ => None,
+    }
+}
+
 fn fusible_producer(quick: &Quick, instruction: &Instruction) -> Option<(Op, Width, u8, Rhs)> {
     let op = match quick.op {
         quick::Op::Add => Op::Add,
@@ -1574,9 +1689,15 @@ fn mem_rmw_sub(op: Op) -> Option<u8> {
 /// zero-extended: always for widths up to a dword, and for a qword only when
 /// the value is within 32 bits. A value outside it is materialised with
 /// `Li64` instead.
+/// Whether an operand's immediate rides in the op's 32-bit field, which an
+/// op sign-extends to its width — as x86 does an `imm32` for a 64-bit
+/// operation, so the negative constants code is full of (`add rsp, -0x18`,
+/// `and rsp, -16`, `cmp rax, -1`) take one op rather than a 64-bit constant
+/// materialised first. At a narrower width only the low bits matter, so
+/// everything fits.
 fn fits_immediate(width: Width, value: u64) -> bool {
     match width {
         Width::Byte | Width::Word | Width::Dword => true,
-        Width::Qword => value <= u64::from(u32::MAX),
+        Width::Qword => i32::try_from(value as i64).is_ok(),
     }
 }

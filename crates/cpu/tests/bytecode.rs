@@ -41,7 +41,12 @@ impl Guest {
     /// different bases (from the arena's own bump allocator), so parallel
     /// tests never collide — the reason a fixed base and a global lock are
     /// both unnecessary.
-    fn at(base: u64, build: impl FnOnce(&mut CodeAssembler, u64)) -> Self {
+    ///
+    /// `cache` decides which engine a run through [`Engine::run`] uses: the
+    /// reference must be [`BlockCache::interpreting`], because the default
+    /// cache transpiles every block it fetches, and a reference that runs
+    /// the bytecode agrees with the bytecode whatever it computes.
+    fn at(base: u64, cache: BlockCache, build: impl FnOnce(&mut CodeAssembler, u64)) -> Self {
         let arena = Arena::at(base, LENGTH);
         let limit = arena.limit();
         let mut space = Space::new(arena.limit());
@@ -51,7 +56,7 @@ impl Guest {
         build(&mut assembler, entry);
         let code = assembler.assemble(entry).expect("assemble");
         space.write(entry, &code).expect("place the program");
-        let mut cache = BlockCache::new();
+        let mut cache = cache;
         cache.drain_invalidations(&mut space);
         let mut tcb = Tcb::new();
         tcb.rip = entry;
@@ -141,6 +146,37 @@ fn run_bytecode(guest: &mut Guest) -> Outcome {
     }
 }
 
+/// Asserts a run left exactly the reference's machine.
+fn same(reference: &Snapshot, other: &Snapshot, what: &str) {
+    assert_eq!(
+        reference.outcome, other.outcome,
+        "{what}: the two machines stopped for different reasons"
+    );
+    for register in 0..16 {
+        assert_eq!(
+            reference.registers[register], other.registers[register],
+            "{what}: register {register} differs: interpreter {:#x} vs {:#x}",
+            reference.registers[register], other.registers[register],
+        );
+    }
+    assert_eq!(reference.rip, other.rip, "{what}: rip differs");
+    assert_eq!(
+        reference.status, other.status,
+        "{what}: status flags differ: interpreter {:#x} vs {:#x}",
+        reference.status, other.status,
+    );
+    assert_eq!(reference.fs_base, other.fs_base, "{what}: fs_base differs");
+    assert_eq!(
+        reference.retired, other.retired,
+        "{what}: retired instruction count differs: interpreter {} vs {}",
+        reference.retired, other.retired,
+    );
+    assert!(
+        reference.memory == other.memory,
+        "{what}: memory differs between the two machines"
+    );
+}
+
 /// Runs `build` both ways and asserts the two machines match. The runs are
 /// sequential and share [`BASE`], so absolute addresses are comparable; the
 /// reference is snapshotted and dropped before the bytecode run maps the same
@@ -156,45 +192,28 @@ fn agree(build: impl Fn(&mut CodeAssembler, u64) + Copy) -> Outcome {
         probe.base()
     };
     let reference = {
-        let mut guest = Guest::at(base, build);
         // Keep the oracle independent of the accelerator under test.
-        guest.cache = BlockCache::interpreting();
+        let mut guest = Guest::at(base, BlockCache::interpreting(), build);
         let outcome = Engine::run(&mut guest.tcb, &mut guest.space, &mut guest.cache, QUANTUM);
         guest.snapshot(outcome)
     };
     let bytecode = {
-        let mut guest = Guest::at(base, build);
+        let mut guest = Guest::at(base, BlockCache::new(), build);
         let outcome = run_bytecode(&mut guest);
         guest.snapshot(outcome)
     };
+    // And the engine's own run loop with the accelerator on — what a
+    // container runs: traces entered and left through the block cache, a
+    // defer re-entering its trace after the one instruction, a repeated
+    // string operation run as many elements at a time as the budget allows.
+    let integrated = {
+        let mut guest = Guest::at(base, BlockCache::new(), build);
+        let outcome = Engine::run(&mut guest.tcb, &mut guest.space, &mut guest.cache, QUANTUM);
+        guest.snapshot(outcome)
+    };
+    same(&reference, &integrated, "the integrated run loop");
 
-    assert_eq!(
-        reference.outcome, bytecode.outcome,
-        "the two machines stopped for different reasons"
-    );
-    for register in 0..16 {
-        assert_eq!(
-            reference.registers[register], bytecode.registers[register],
-            "register {register} differs: interpreter {:#x} vs bytecode {:#x}",
-            reference.registers[register], bytecode.registers[register],
-        );
-    }
-    assert_eq!(reference.rip, bytecode.rip, "rip differs");
-    assert_eq!(
-        reference.status, bytecode.status,
-        "status flags differ: interpreter {:#x} vs bytecode {:#x}",
-        reference.status, bytecode.status,
-    );
-    assert_eq!(reference.fs_base, bytecode.fs_base, "fs_base differs");
-    assert_eq!(
-        reference.retired, bytecode.retired,
-        "retired instruction count differs: interpreter {} vs bytecode {}",
-        reference.retired, bytecode.retired,
-    );
-    assert!(
-        reference.memory == bytecode.memory,
-        "memory differs between the two machines"
-    );
+    same(&reference, &bytecode, "the bytecode driver");
     reference.outcome
 }
 
@@ -263,7 +282,7 @@ fn high_byte_alu_preserves_neighbors_and_live_flags() {
 #[test]
 fn high_byte_alu_is_lowered_instead_of_deferred() {
     let base = { let arena = Arena::new(LENGTH); arena.base() };
-    let mut guest = Guest::at(base, |a, _| {
+    let mut guest = Guest::at(base, BlockCache::new(), |a, _| {
         a.and(dh, 1u32).unwrap();
         a.add(ah, bh).unwrap();
         a.cmp(ch, dh).unwrap();
@@ -494,6 +513,40 @@ fn lea_with_displacement_agrees() {
         a.lea(rcx, qword_ptr(rbx - 16)).unwrap();
         a.lea(rbx, qword_ptr(rbx + 8)).unwrap(); // dest == base
         a.lea(rdx, qword_ptr(rbx + rax * 4 + 32)).unwrap(); // with index too
+        a.syscall().unwrap();
+    });
+}
+
+#[test]
+fn lea_into_a_32_bit_register_agrees() {
+    // A 32-bit `lea` drops the carry out of bit 31 and zero-extends. rustc
+    // emits exactly this to bias a `match` on a u32 into a jump-table index:
+    // 0xE000_ED94 + 0x1FFF_126C is 0x1_0000_0000, so the index is 0, and a
+    // 64-bit sum indexes four gigabytes past the table.
+    agree(|a, _| {
+        a.mov(rsi, 0xE000_ED94u64).unwrap();
+        a.lea(eax, dword_ptr(rsi + 0x1FFF_126C)).unwrap();
+        a.mov(rbx, 0xFFFF_FFFF_0000_0001u64).unwrap();
+        a.lea(ecx, dword_ptr(rbx)).unwrap(); // no displacement: a move, narrowed
+        a.mov(rdx, u64::MAX).unwrap();
+        a.lea(dx, word_ptr(rbx + 2)).unwrap(); // 16 bits: merges into the low half
+        a.syscall().unwrap();
+    });
+}
+
+#[test]
+fn a_jump_table_index_from_a_32_bit_lea_agrees() {
+    // The shape rustc gives `match addr { 0xE000_ED94 => …, … }`: bias with a
+    // 32-bit `lea`, bound-check, and index a table of 32-bit offsets.
+    agree(|a, entry| {
+        let mut out = a.create_label();
+        a.mov(rsi, 0xE000_ED94u64).unwrap();
+        a.mov(rcx, entry + 0x1000).unwrap();
+        a.lea(eax, dword_ptr(rsi + 0x1FFF_126C)).unwrap();
+        a.cmp(eax, 0xC).unwrap();
+        a.ja(out).unwrap();
+        a.movsxd(rdx, dword_ptr(rcx + rax * 4)).unwrap();
+        a.set_label(&mut out).unwrap();
         a.syscall().unwrap();
     });
 }
@@ -801,6 +854,193 @@ fn lea_narrow_destinations_truncate_the_address() {
         a.lea(r8d, dword_ptr(r8 + rcx)).unwrap();
         a.mov(r9, 0xabcd_1234_0000_0000u64).unwrap();
         a.lea(r9w, word_ptr(rbx + rcx + 8)).unwrap();
+        a.syscall().unwrap();
+    });
+}
+
+#[test]
+fn memory_compares_fused_with_their_branch_agree() {
+    // `cmp`/`test` against memory followed by a `jcc`: the operand loaded,
+    // then one fused compare-and-branch. Memory on either side, an immediate
+    // (negative, sign-extended) and a register, indexed addressing, a byte.
+    agree(|a, entry| {
+        let buf = entry + 0x1000;
+        a.mov(rbx, buf).unwrap();
+        a.mov(rcx, 2u64).unwrap();
+        a.mov(rax, 0xffff_ffff_ffff_ffffu64).unwrap();
+        a.mov(qword_ptr(rbx), rax).unwrap();
+        a.mov(rdx, 0x10u64).unwrap();
+        a.mov(qword_ptr(rbx + 8), rdx).unwrap();
+        a.mov(dword_ptr(rbx + rcx * 4 + 16), 7u32 as i32).unwrap();
+        a.mov(rsi, 0u64).unwrap();
+        let mut one = a.create_label();
+        a.cmp(qword_ptr(rbx), -1i32).unwrap();
+        a.jne(one).unwrap();
+        a.add(rsi, 1i32).unwrap();
+        a.set_label(&mut one).unwrap();
+        let mut two = a.create_label();
+        a.cmp(qword_ptr(rbx + 8), rdx).unwrap();
+        a.jne(two).unwrap();
+        a.add(rsi, 2i32).unwrap();
+        a.set_label(&mut two).unwrap();
+        let mut three = a.create_label();
+        a.mov(edi, 9u32).unwrap();
+        a.cmp(edi, dword_ptr(rbx + rcx * 4 + 16)).unwrap();
+        a.jb(three).unwrap();
+        a.add(rsi, 4i32).unwrap();
+        a.set_label(&mut three).unwrap();
+        let mut four = a.create_label();
+        a.test(byte_ptr(rbx), 1i32).unwrap();
+        a.jz(four).unwrap();
+        a.add(rsi, 8i32).unwrap();
+        a.set_label(&mut four).unwrap();
+        // Flags still live after the branch: a setcc reads the same compare.
+        let mut five = a.create_label();
+        a.cmp(qword_ptr(rbx + 8), 0x20i32).unwrap();
+        a.jge(five).unwrap();
+        a.set_label(&mut five).unwrap();
+        a.setl(cl).unwrap();
+        a.syscall().unwrap();
+    });
+}
+
+#[test]
+fn single_op_addressing_and_negative_immediates_agree() {
+    // The shapes the zero register and sign-extended immediates turn into
+    // one op: `lea` of every form, a %rip-relative load and `lea`, negative
+    // qword immediates on the ALU, `imul` and `adc`, and a constant exit.
+    agree(|a, entry| {
+        let mut data = a.create_label();
+        let mut out = a.create_label();
+        a.mov(rbx, entry + 0x1000).unwrap();
+        a.mov(rcx, 5u64).unwrap();
+        a.lea(rax, qword_ptr(rbx + rcx * 8 - 16)).unwrap();
+        a.lea(rdx, qword_ptr(rcx * 4 + 0x10)).unwrap();
+        a.lea(esi, dword_ptr(rbx + rcx * 2 + 7)).unwrap();
+        a.lea(rdi, qword_ptr(rbx - 0x30)).unwrap();
+        a.lea(r8, qword_ptr(data)).unwrap();
+        a.mov(r9, qword_ptr(data)).unwrap();
+        a.add(rax, -0x18i32).unwrap();
+        a.and(rdx, -16i32).unwrap();
+        a.cmp(rcx, -1i32).unwrap();
+        a.setg(r10b).unwrap();
+        a.imul_3(r11, rcx, -3i32).unwrap();
+        a.stc().unwrap();
+        a.adc(r12, -2i32).unwrap();
+        a.sub(r13, -0x7fff_ffffi32).unwrap();
+        a.jmp(out).unwrap();
+        a.set_label(&mut data).unwrap();
+        a.dq(&[0x0123_4567_89ab_cdef]).unwrap();
+        a.set_label(&mut out).unwrap();
+        a.syscall().unwrap();
+    });
+}
+
+#[test]
+fn fused_conditions_decided_from_the_operands_agree() {
+    // Every condition a fused cmp or test decides without its flags record,
+    // at three widths, over values either side of each sign boundary. Each
+    // width-and-producer group shifts its own register left (by `lea`, which
+    // leaves the flags alone) and sets the low bit when the branch is not
+    // taken, so every decision is its own bit and one wrong one shows.
+    let values: [u64; 6] = [0, 1, 0x7f, 0x80, 0x7fff_ffff, 0xffff_ffff_ffff_ffff];
+    for (x, y) in values.iter().flat_map(|x| values.iter().map(move |y| (*x, *y))) {
+        agree(|a, _| {
+            a.mov(rbx, x).unwrap();
+            a.mov(rcx, y).unwrap();
+            macro_rules! case {
+                ($compare:expr, $jump:ident, $acc:expr) => {{
+                    let mut skip = a.create_label();
+                    a.lea($acc, qword_ptr($acc + $acc)).unwrap();
+                    $compare;
+                    a.$jump(skip).unwrap();
+                    a.or($acc, 1i32).unwrap();
+                    a.set_label(&mut skip).unwrap();
+                }};
+            }
+            macro_rules! conditions {
+                ($compare:expr, $acc:expr) => {{
+                    a.xor($acc, $acc).unwrap();
+                    case!($compare, je, $acc);
+                    case!($compare, jne, $acc);
+                    case!($compare, jb, $acc);
+                    case!($compare, jae, $acc);
+                    case!($compare, jbe, $acc);
+                    case!($compare, ja, $acc);
+                    case!($compare, jl, $acc);
+                    case!($compare, jge, $acc);
+                    case!($compare, jle, $acc);
+                    case!($compare, jg, $acc);
+                    case!($compare, js, $acc);
+                    case!($compare, jns, $acc);
+                }};
+            }
+            conditions!(a.cmp(rbx, rcx).unwrap(), rax);
+            conditions!(a.cmp(ebx, ecx).unwrap(), rdx);
+            conditions!(a.cmp(bl, cl).unwrap(), rsi);
+            conditions!(a.test(rbx, rcx).unwrap(), rdi);
+            conditions!(a.test(ebx, ecx).unwrap(), r8);
+            conditions!(a.test(bl, cl).unwrap(), r9);
+            a.syscall().unwrap();
+        });
+    }
+}
+
+#[test]
+fn movzx_from_memory_agrees() {
+    // movzx into 32- and 64-bit registers is one zero-extending load; into a
+    // 16-bit one it keeps the upper bits, and stays two ops.
+    agree(|a, entry| {
+        let buf = entry + 0x1000;
+        a.mov(rbx, buf).unwrap();
+        a.mov(rcx, 3u64).unwrap();
+        a.mov(rdx, 0xfedc_ba98_7654_3210u64).unwrap();
+        a.mov(qword_ptr(rbx), rdx).unwrap();
+        a.mov(qword_ptr(rbx + 24), rdx).unwrap();
+        a.mov(rax, 0xffff_ffff_ffff_ffffu64).unwrap();
+        a.mov(rsi, rax).unwrap();
+        a.mov(rdi, rax).unwrap();
+        a.mov(r8, rax).unwrap();
+        a.mov(r9, rax).unwrap();
+        a.movzx(eax, byte_ptr(rbx + 7)).unwrap();
+        a.movzx(rsi, word_ptr(rbx + 2)).unwrap();
+        a.movzx(edi, byte_ptr(rbx + rcx * 8)).unwrap();
+        a.movzx(r8, word_ptr(rbx + rcx * 8 + 2)).unwrap();
+        a.movzx(r9w, byte_ptr(rbx + 1)).unwrap();
+        a.movsx(r10, byte_ptr(rbx + 7)).unwrap();
+        a.syscall().unwrap();
+    });
+}
+
+#[test]
+fn repeated_string_operations_agree() {
+    // `rep stos` and `rep movs` long enough to be run many elements at a
+    // time, inside a trace that defers them, at two widths; a backwards
+    // `rep movs` (direction flag set); and a zero count. Every element still
+    // retires, so the counts must match the interpreter's exactly.
+    agree(|a, entry| {
+        let buf = entry + 0x2000;
+        a.mov(rdi, buf).unwrap();
+        a.mov(rcx, 3000u64).unwrap();
+        a.mov(rax, 0x0102_0304_0506_0708u64).unwrap();
+        a.rep().stosq().unwrap();
+        a.mov(rdi, buf + 0x6000).unwrap();
+        a.mov(rcx, 777u64).unwrap();
+        a.mov(al, 0x5au32).unwrap();
+        a.rep().stosb().unwrap();
+        a.mov(rsi, buf).unwrap();
+        a.mov(rdi, buf + 0x8000).unwrap();
+        a.mov(rcx, 1500u64).unwrap();
+        a.rep().movsq().unwrap();
+        a.std().unwrap();
+        a.mov(rsi, buf + 0x100).unwrap();
+        a.mov(rdi, buf + 0x7000).unwrap();
+        a.mov(rcx, 40u64).unwrap();
+        a.rep().movsb().unwrap();
+        a.cld().unwrap();
+        a.xor(rcx, rcx).unwrap();
+        a.rep().stosq().unwrap();
+        a.add(rdx, rdi).unwrap();
         a.syscall().unwrap();
     });
 }

@@ -89,6 +89,9 @@ pub struct System<'a, S: Store> {
     /// How many thread quanta the running process has used since it was
     /// given the processor. See [`SLICE`].
     slice: u64,
+    /// Whether a turn has moved a board on since the host last asked
+    /// ([`System::board_moved`]).
+    board_moved: bool,
     /// Whether the host's shutdown request has already been delivered.
     stopping: bool,
     /// How the *first* process ended, in full.
@@ -113,6 +116,19 @@ pub struct System<'a, S: Store> {
     departed: u64,
     departed_accelerated: u64,
     departed_blocks: u64,
+    /// The clock's rate, for every process's vDSO: nanoseconds per tick,
+    /// measured container-wide and only across stretches with no idle pass
+    /// in them — see `System::refresh_clock` for why — and the sample
+    /// the next measurement starts from, cleared by an idle pass.
+    clock_rate: u64,
+    clock_sample: Option<(u64, u64)>,
+    /// The container's timebase, which every process's vDSO page holds a
+    /// copy of. See `Kernel::adopt_timebase`.
+    clock: crate::vdso::Timebase,
+    /// How long the last idle pass found the container could be left
+    /// alone: until its earliest deadline, or `None` when nothing waits for
+    /// time. See [`System::idle_wait`].
+    wait: Option<u64>,
 }
 
 impl<'a, S: Store + Clone> System<'a, S> {
@@ -128,9 +144,14 @@ impl<'a, S: Store + Clone> System<'a, S> {
             current: 0,
             next: FIRST + 1,
             slice: 0,
+            board_moved: false,
             stopping: false,
             ending: None,
             departed: 0,
+            clock_rate: 0,
+            clock_sample: None,
+            clock: crate::vdso::Timebase::default(),
+            wait: None,
             departed_accelerated: 0,
             departed_blocks: 0,
         }
@@ -214,9 +235,45 @@ impl<'a, S: Store + Clone> System<'a, S> {
         if index == self.current {
             return;
         }
+        self.sweep_orphans();
         self.containers[self.current].process.kernel.deactivate();
         self.current = index;
         self.containers[index].process.kernel.activate();
+    }
+
+    /// Frees the unlinked files no process has open any more.
+    ///
+    /// The writable layer is the container's, and a process deciding
+    /// whether an unlinked file's bytes can go sees only its own
+    /// descriptors: a shell that unlinks a here-document after forking the
+    /// command that reads it must not free it under that command. So a
+    /// process that is not alone leaves the decision here, where every
+    /// table can be asked. Run at every switch and every exit, which bounds
+    /// how long the bytes outstay their last reader.
+    fn sweep_orphans(&mut self) {
+        let orphans = {
+            let vfs = &mut self.containers[self.current].process.kernel.vfs;
+            let root = vfs.root();
+            match vfs.filesystem_of_mut(root).ok().and_then(|filesystem| filesystem.writable()) {
+                Some(overlay) => overlay.take_orphans(),
+                None => return,
+            }
+        };
+        for node in orphans {
+            let held = self
+                .containers
+                .iter()
+                .any(|container| container.process.kernel.files.holds(node));
+            if held {
+                // Its holder's `close` puts it back on the list.
+                continue;
+            }
+            let vfs = &mut self.containers[self.current].process.kernel.vfs;
+            let root = vfs.root();
+            if let Some(overlay) = vfs.filesystem_of_mut(root).ok().and_then(|filesystem| filesystem.writable()) {
+                let _ = overlay.release(node);
+            }
+        }
     }
 
     /// Picks the next process with something to run, round-robin.
@@ -390,6 +447,24 @@ impl<'a, S: Store + Clone> System<'a, S> {
         self.turn_toward(None)
     }
 
+    /// Holds the board at a horizon of its own — just after its
+    /// `instructions`th instruction, or the first instruction boundary at
+    /// or after `time` picoseconds, whichever comes first (`u64::MAX` for
+    /// neither) — which nothing that runs it will take it past. Answers
+    /// where it stands; `None` when there is no board (yet).
+    ///
+    /// For standing the board at an instant of its own, which the
+    /// container's count of instructions does not name: an idle container
+    /// retires none, while the board, moved on at each of its idle turns,
+    /// runs on. See `zaqaru_stop_at_board`.
+    pub fn hold_board(&mut self, instructions: u64, time: u64) -> Option<BoardHold> {
+        let shared = crate::board::Shared::clone(&self.current().kernel.board);
+        let mut slot = shared.borrow_mut();
+        let crate::board::Slot::Present(board) = &mut *slot else { return None };
+        board.machine.horizon = armv6m::Horizon { instructions, time };
+        Some(BoardHold { there: board.machine.at_horizon(), instructions: board.machine.retired, time: board.machine.time })
+    }
+
     /// A turn that stops on an instruction. With `stop_at` set, the running
     /// process gets the smaller of a quantum and the instructions left to
     /// the target, interpreted exactly when it is the latter, and the
@@ -414,6 +489,11 @@ impl<'a, S: Store + Clone> System<'a, S> {
             .map(|thread| thread.tcb.retired)
             .sum();
         self.current().clock_base = total - own;
+        self.current().sync_clock();
+        // The container's clock, if it has moved since this process last
+        // had a turn.
+        let clock = self.clock;
+        self.current().kernel.adopt_timebase(clock);
         let progress = match stop_at.map(|target| target.saturating_sub(self.retired())) {
             Some(0) => return Turn::Stopped,
             Some(left) if left < cpu::QUANTUM => self.current().step_exact(left),
@@ -504,7 +584,11 @@ impl<'a, S: Store + Clone> System<'a, S> {
         // worth, because it scales with the number of open connections.
         if why == Yield::Quantum && self.slice == 0 {
             self.current().kernel.pump(None);
-            self.current().kernel.refresh_timebase();
+            self.refresh_clock(true);
+            // The board, if there is one, up to the clock just read.
+            let at = self.retired();
+            self.current().kernel.service_board(at);
+            self.board_moved |= self.current().kernel.board_wake().is_some();
             self.take_shutdown();
             // And the container's own store: whatever the outside asked
             // since the last slice. Kernel state only, like the pump.
@@ -522,6 +606,20 @@ impl<'a, S: Store + Clone> System<'a, S> {
             });
         }
         Turn::Ran
+    }
+
+    /// Whether a turn has moved a running board on since this was last
+    /// asked: what a run toward a count of instructions stops at, to hand
+    /// the host the board as it now is. A board that falls behind the
+    /// container's clock catches up in one turn, and while a process runs
+    /// slowly, as one polling does, that turn comes once a slice; a run
+    /// that went on to its count would take as many of them as it took
+    /// slices, and the host would see nothing of the board for all of
+    /// them (seconds, in a browser that runs it slower than a board needs).
+    /// Where a run stops is no part of what the container does, which is a
+    /// function of instructions retired, so a recording replays the same.
+    pub fn board_moved(&mut self) -> bool {
+        core::mem::take(&mut self.board_moved)
     }
 
     /// Why nothing can run, process by process and thread by thread.
@@ -637,6 +735,43 @@ impl<'a, S: Store + Clone> System<'a, S> {
         text
     }
 
+    /// Samples the host clock and makes the container's timebase from it,
+    /// then hands it to the running process. `measure` says whether the
+    /// stretch since the last sample was spent running, so that its rate
+    /// means something: the counter is retired instructions, which stand
+    /// still while the container is idle and the clock does not, and a rate
+    /// measured across an idle sleep — the sleep over a handful of
+    /// instructions — runs every guest's clock seconds ahead.
+    fn refresh_clock(&mut self, measure: bool) {
+        let ticks = self.retired().wrapping_mul(cpu::exec::TIMESTAMP_STEP);
+        let kernel = &mut self.current().kernel;
+        let (Some(realtime), Some(monotonic)) = (kernel.realtime(), kernel.host_monotonic()) else {
+            // No clock mounted: every vDSO page stays unusable, and the
+            // syscall answers instead — `EINVAL`, as it always has.
+            return;
+        };
+        match (measure, self.clock_sample) {
+            (true, Some((then, before))) => {
+                if let Some(rate) = crate::vdso::Timebase::rate(monotonic.saturating_sub(then), ticks.wrapping_sub(before)) {
+                    self.clock_rate = rate;
+                }
+                self.clock_sample = Some((monotonic, ticks));
+            }
+            (true, None) => self.clock_sample = Some((monotonic, ticks)),
+            (false, _) => self.clock_sample = None,
+        }
+        // Before the container's first sample, the running process's own
+        // page is the timebase to continue from: its vDSO was published
+        // at `exec` from a sample of its own.
+        let previous = match self.clock.usable {
+            0 => self.current().kernel.timebase,
+            _ => self.clock,
+        };
+        self.clock = previous.next(realtime, monotonic, ticks, self.clock_rate);
+        let clock = self.clock;
+        self.current().kernel.adopt_timebase(clock);
+    }
+
     /// Nothing can run. Answers whether anything might, later.
     ///
     /// **This is the only place a clock is read for scheduling**, and it is
@@ -657,11 +792,29 @@ impl<'a, S: Store + Clone> System<'a, S> {
     /// the earliest deadline is known, so "wait for a host event or that
     /// long" is the one call that turns this spin into a sleep. Until then
     /// it spins, which costs a core and is correct.
+    /// How long the container can be left alone after the idle turn just
+    /// returned: until the earliest deadline anything is waiting for, in
+    /// nanoseconds, or `None` when nothing waits for time. What a host that
+    /// can sleep should sleep for, or until it has something to deliver.
+    pub fn idle_wait(&self) -> Option<u64> {
+        self.wait
+    }
+
     fn idle(&mut self) -> bool {
+        // Until this pass finds a deadline, nothing says to wait at all: an
+        // early return means something is runnable again.
+        self.wait = Some(0);
         // Nothing can run, so this is the other moment the container is
         // already crossing the boundary — and the clock a sleeping container
         // wakes to must be the time it woke, not the time it went to sleep.
-        self.current().kernel.refresh_timebase();
+        // Its counter brought up to the container's first, since other
+        // processes may have run since this one last did; and the rate not
+        // measured, since time passed here with nothing retiring.
+        let total = self.retired();
+        let own: u64 = self.current().kernel.machine.threads.all().iter().map(|thread| thread.tcb.retired).sum();
+        self.current().clock_base = total - own;
+        self.current().sync_clock();
+        self.refresh_clock(false);
         // First, because a pending shutdown is exactly what makes a
         // container that looks stuck not stuck: every process parked on a
         // signal that has not come is a deadlock until somebody sends one.
@@ -669,19 +822,30 @@ impl<'a, S: Store + Clone> System<'a, S> {
         if self.stopping && self.anything_runnable() {
             return true;
         }
+        // The board runs while the processes wait, and what it answers a
+        // debugger is what a parked process is waiting *for*: if it moved
+        // bytes, somebody may be runnable now, and that is not idle.
+        let at = self.retired();
+        if self.current().kernel.service_board(at) {
+            return true;
+        }
+        // A running board is a deadline of its own: the container wakes to
+        // move it on even when no process has anything to wait for.
+        let board = self.current().kernel.board_wake();
         let deadline = self
             .containers
             .iter()
             .filter(|container| container.status.is_none())
             .filter_map(|container| container.process.earliest_deadline())
+            .chain(board)
             .min();
         // Something outside may still change things. A container with a
         // listener the host answers for is *at rest*, not deadlocked, and
         // this is where the difference is decided.
-        let listening = self
-            .containers
-            .iter()
-            .any(|container| container.status.is_none() && container.process.kernel.has_edge());
+        let listening = self.containers.iter().any(|container| {
+            container.status.is_none() && container.process.kernel.has_edge()
+        });
+        self.wait = None;
         let Some(deadline) = deadline else {
             if listening {
                 // Wait for the host rather than spin: nothing here is runnable
@@ -697,32 +861,26 @@ impl<'a, S: Store + Clone> System<'a, S> {
             // deadlock the stall report is written for.
             return false;
         };
+        let Some(now) = self.current().kernel.monotonic() else {
+            // A deadline with no clock to expire against. Reporting it as a
+            // deadlock is right and the stall report names the threads.
+            return false;
+        };
+        self.wait = Some(deadline.saturating_sub(now));
         let mut woken = false;
-        let mut until = None;
         for index in 0..self.containers.len() {
             if self.containers[index].status.is_some() {
                 continue;
             }
-            let process = &mut self.containers[index].process;
-            let Some(now) = process.kernel.monotonic() else {
-                continue;
-            };
-            // Each process publishes its own calibrated vDSO timebase.
-            // Compare its deadlines with that clock, then compare durations.
-            if let Some(deadline) = process.earliest_deadline() {
-                let remaining = deadline.saturating_sub(now);
-                until = Some(until.map_or(remaining, |held: u64| held.min(remaining)));
-            }
-            woken |= process.expire(now);
+            woken |= self.containers[index].process.expire(now);
         }
-        let Some(until) = until else { return woken; };
         if !woken && listening {
             // Nothing has expired yet and the host may still have something.
             // Waiting until the earliest deadline turns the spin into a
             // sleep without ever waiting past a timeout the guest set.
             // Never longer than [`PATIENCE`], and never past the guest's own
             // deadline — whichever comes first.
-            let until = until / 1_000_000;
+            let until = deadline.saturating_sub(now) / 1_000_000;
             woken |= self
                 .current()
                 .kernel
@@ -1117,6 +1275,8 @@ impl<'a, S: Store + Clone> System<'a, S> {
                 thread.tcb.accelerated = 0;
             }
         }
+        // Its descriptors were the last on some unlinked file, perhaps.
+        self.sweep_orphans();
         let parent = self.containers[index].parent;
         // Whatever this process was the parent of is now `init`'s, which is
         // the first process — the same rule Linux has, and here it is what
@@ -1146,6 +1306,18 @@ impl<'a, S: Store + Clone> System<'a, S> {
         }
     }
 
+}
+
+/// Where the board stands against the horizon it is held at: see
+/// [`System::hold_board`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoardHold {
+    /// It stands at the horizon.
+    pub there: bool,
+    /// Where it stands: its instructions retired, and its simulated time
+    /// in picoseconds.
+    pub instructions: u64,
+    pub time: u64,
 }
 
 /// Why the running process stopped, which is what decides whether another

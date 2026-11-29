@@ -13,37 +13,6 @@
 
 use cpu::state::Tcb;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn timestamp_is_continuous_across_threads_and_fork() {
-        let mut threads = Threads::new();
-        threads.current_mut().tcb.retired = 1_000;
-        let initial = threads.current().tcb.timestamp();
-        let mut child = Tcb::new();
-        child.retired = 10;
-        threads.spawn(child);
-        assert!(threads.schedule());
-        assert_eq!(threads.current().tcb.timestamp(), initial);
-        threads.current_mut().tcb.retired += 25;
-        let advanced = threads.current().tcb.timestamp();
-        assert!(advanced > initial);
-        threads.current_mut().state = State::Sleeping { deadline: 1 };
-        assert!(threads.schedule());
-        assert_eq!(threads.current().tcb.timestamp(), advanced);
-        assert_eq!(threads.current().tcb.retired, 1_000);
-        assert_eq!(threads.only_current().current().tcb.timestamp(), advanced);
-        threads.current_mut().tcb.retired += 10;
-        let advanced = threads.current().tcb.timestamp();
-        threads.all_mut()[1].state = State::Runnable;
-        assert!(threads.schedule());
-        assert_eq!(threads.current().tcb.timestamp(), advanced);
-        assert_eq!(threads.current().tcb.retired, 35);
-    }
-}
-
 /// The first thread's identifier, and the process's.
 ///
 /// One process, so one process id; the first thread's id is the same number,
@@ -301,6 +270,11 @@ impl Threads {
         let current = self.current();
         let mut thread = Thread::new(FIRST, current.tcb.clone());
         thread.owned = current.owned;
+        // The child's share of the retired count starts at none, as a new
+        // thread's does: a copy of the parent's would be counted twice, and
+        // the container's count would jump by it at the fork.
+        thread.tcb.retired = 0;
+        thread.tcb.accelerated = 0;
         Self {
             threads: vec![thread],
             current: 0,
@@ -340,12 +314,6 @@ impl Threads {
         for step in 1..=count {
             let candidate = (self.current + step) % count;
             if self.threads[candidate].is_runnable() {
-                // The vDSO timebase is process-wide. Carry its counter across
-                // switches, including switches away from blocked threads.
-                let outgoing = &self.threads[self.current].tcb;
-                let ticks = outgoing.retired.wrapping_add(outgoing.timestamp_base);
-                let incoming = &mut self.threads[candidate].tcb;
-                incoming.timestamp_base = ticks.wrapping_sub(incoming.retired);
                 self.current = candidate;
                 return true;
             }
