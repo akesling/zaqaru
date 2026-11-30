@@ -5,15 +5,33 @@ edition = "2024"
 license.workspace = true
 description = "The x86-64 machine: an interpreter, and the bytecode it transpiles hot blocks into"
 
+[[example]]
+name = "specialize"
+crate-type = ["cdylib"]
+required-features = ["specialize"]
+
 [lib]
 name = "cpu"
 
 [features]
+# Opt-in partial-evaluation experiment; no effect on normal container builds.
+specialize = []
+# Runtime trace discovery for the manual Assembly evolution experiment.
+evolution = ["specialize"]
+regions = ["evolution"]
+guarded-stack = ["regions"]
+stack-forwarding = ["guarded-stack"]
+virtual-flags = ["specialize"]
+shared-exit = ["specialize"]
+direct-transfers = ["specialize"]
 # Counting what a real program retires, so that the next instruction to
 # lower is chosen by measurement rather than by reading code and guessing.
 # Off by default because it runs once per retired instruction, which is the
 # one place this engine cannot afford anything.
 histogram = []
+# And the bytecode's own: which ops it dispatches, and which pairs, for
+# choosing what to fuse. Off by default for the same reason.
+opcount = []
 # Instructions as text, for the debugger's disassembly panel: iced's fast
 # formatter, which the engine itself never needs. See `disassembly`.
 disassembly = ["iced-x86/fast_fmt"]

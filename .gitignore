@@ -12,3 +12,17 @@
 /web/demo
 /_site
 /web/brotli.wasm
+
+# Local benchmark results and Python harness caches.
+/benchmark-results/
+/tools/microbench/__pycache__/
+
+# Builds for linux/amd64 from a non-Linux host, made in a container; see
+# demo/hubris.
+/target-linux
+/target-profile
+
+# The board demos: the Hubris checkout they are built from (web/demo_build.py),
+# and the shareware Doom WAD, which is not ours to commit.
+/target-demo
+/demo/doom/*.wad

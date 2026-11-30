@@ -256,6 +256,43 @@ export class Edge {
       else this.waiting.push({ port, request, resolve, halfClose });
     });
   }
+  /// Opens a connection to `port` that stays open: a terminal's, or a
+  /// browser-side peer's. What the guest writes reaches `onData` as it is
+  /// written, and `onClose` is told once, when the guest closes; both run
+  /// outside the Wasm import, so a consumer cannot re-enter the guest while
+  /// it writes bytes. Answers a handle whose `send(bytes)` delivers more to
+  /// the guest and whose `close()` is the page's end of file. A published
+  /// port not yet listened on keeps the connection waiting, and what is
+  /// sent waits with it.
+  open(port, { onData = () => {}, onClose = () => {} } = {}) {
+    if (!this.published.has(port)) throw new Error(`port ${port} is not reachable`);
+    const connection = { id: null, incoming: new Uint8Array(0), outgoing: [], closed: false, ended: false, onData, onClose };
+    const start = () => {
+      connection.id = this.first + this.connections.length;
+      this.connections.push(connection);
+      this.events.push(`open ${connection.id} ${port} 127.0.0.1:${40000 + connection.id}`);
+      if (connection.incoming.length) this.events.push(`data ${connection.id}`);
+      if (connection.ended) this.events.push(`eof ${connection.id}`);
+    };
+    if (this.listening.has(port)) start();
+    else this.waiting.push({ port, start });
+    return {
+      send: (data) => {
+        if (connection.closed || connection.ended) throw new Error("connection is closed");
+        if (connection.incoming.length + data.length > 64 * 1024 * 1024) throw new Error("connection input exceeds 64 MiB");
+        const joined = new Uint8Array(connection.incoming.length + data.length);
+        joined.set(connection.incoming);
+        joined.set(data, connection.incoming.length);
+        connection.incoming = joined;
+        if (connection.id !== null) this.events.push(`data ${connection.id}`);
+      },
+      close: () => {
+        if (connection.closed || connection.ended) return;
+        connection.ended = true;
+        if (connection.id !== null) this.events.push(`eof ${connection.id}`);
+      },
+    };
+  }
   connect(port, request, resolve, halfClose) {
     const id = this.first + this.connections.length;
     this.connections.push({ incoming: request.slice(), outgoing: [], resolve, closed: false });
@@ -290,17 +327,35 @@ export class Edge {
         this.listening.add(port);
         const arrived = this.waiting.filter((w) => w.port === port);
         this.waiting = this.waiting.filter((w) => w.port !== port);
-        for (const { request, resolve, halfClose } of arrived) this.connect(port, request, resolve, halfClose);
+        for (const waiting of arrived) {
+          if (waiting.start) waiting.start();
+          else this.connect(port, waiting.request, waiting.resolve, waiting.halfClose);
+        }
       }
       return segmentsOf(["iso", "net", published ? "listener" : "loopback", String(port)]);
     }
     if (what === "conn") {
       const connection = this.connections[Number(which) - this.first];
       if (!connection) throw "a connection that is not open";
-      if (leaf === "tx") connection.outgoing.push(data.slice());
+      if (leaf === "tx") {
+        const copy = data.slice();
+        if (connection.onData) {
+          const receive = connection.onData;
+          queueMicrotask(() => receive(copy));
+        }
+        else connection.outgoing.push(copy);
+      }
       else if (leaf === "ctl") {
         if (!connection.closed) {
           connection.closed = true;
+          if (connection.onClose) {
+            connection.incoming = new Uint8Array();
+            const close = connection.onClose;
+            delete connection.onData;
+            delete connection.onClose;
+            queueMicrotask(close);
+            return path;
+          }
           const total = connection.outgoing.reduce((n, part) => n + part.length, 0);
           const response = new Uint8Array(total);
           let at = 0;
@@ -316,7 +371,13 @@ export class Edge {
     throw `${key(path)} is not writable`;
   }
   snapshot() {
-    return this;
+    // Replay reads come from the tape. Its writes must never reach live
+    // browser peers (especially a notebook's still-open WebSocket).
+    const replay = new Edge([...this.published]);
+    replay.load(this.save());
+    replay.write = (path, data) => text(path[2]) === "conn"
+      ? path : Edge.prototype.write.call(replay, path, data);
+    return replay;
   }
   /// What the guest knows of the edge: which ports it listens on, and how
   /// many connections it has been handed. Open connections are not saved —
@@ -476,6 +537,13 @@ export class MountTable {
   }
   write(path, data) {
     if (path.length === 3 && this.isLogPath(path) && text(path[2]) === "timeline") this.syscalls++;
+    // Where a run toward an instant has got to: for whoever waits on it,
+    // not the container's own.
+    if (path.length === 2 && text(path[0]) === "zaqaru" && text(path[1]) === "progress") {
+      const [board, instructions, retired] = text(data).split(" ").map(Number);
+      this.progress?.({ board, instructions, retired });
+      return { ok: [] };
+    }
     const found = this.resolve(path);
     if (!found) return { error: `nothing is mounted at ${key(path)}` };
     let answer;
@@ -535,6 +603,8 @@ export class MountTable {
         if (!edge) continue;
         store = edge.load(state);
       } else if (state.kind === "server") continue;
+      // USB devices are the world's, like the edge: a file does not hold them.
+      else if (state.kind === "usb") continue;
       else throw `a saved store of kind ${state.kind}`;
       table.mount(path, store);
     }
@@ -695,9 +765,18 @@ export class Container {
     };
   }
 
+  /// A turn's answer. An idle one says how long the container can be left
+  /// before anything in it waits on time — `wait`, in milliseconds, or
+  /// `Infinity` when nothing does — so a host can sleep for that rather than
+  /// guess.
   decode(word) {
     const kind = word & 0xff;
-    return { kind, status: kind === KIND.FINISHED ? (word >> 8) & 0xff : null };
+    const wait = kind === KIND.IDLE ? (word >>> 8) & 0xffffff : null;
+    return {
+      kind,
+      status: kind === KIND.FINISHED ? (word >> 8) & 0xff : null,
+      wait: wait === null ? null : wait === 0xffffff ? Infinity : wait / 1000,
+    };
   }
 
   /// Runs until the container has retired `until` instructions in total,
@@ -711,6 +790,29 @@ export class Container {
   /// there, for reading; not for continuing.
   stopAt(target) {
     return this.decode(this.instance.exports.zaqaru_stop_at(BigInt(target)));
+  }
+
+  /// Runs until the board stands at an instant of its own and holds it
+  /// there, for reading: `{ instructions }`, just after the board's
+  /// instruction of that count, or `{ time }`, the first instruction
+  /// boundary at or after that many picoseconds of its simulated time. The
+  /// container's count of instructions doesn't name such an instant — an
+  /// idle container retires none while its board runs on — so this runs
+  /// turns, idle ones too, to the one the board arrives in. Not past
+  /// `bound` of the container's instructions, if given: whoever asks reads
+  /// where the board got to. Not for continuing.
+  ///
+  /// `progress({ board, instructions, retired })`, if given, is told where
+  /// it has got to as it goes: the board's time and instructions, the
+  /// container's.
+  stopAtBoard({ instructions, time }, bound = -1, progress = null) {
+    const [kind, target] = instructions !== undefined ? [0, instructions] : [1, time];
+    this.mounts.progress = progress;
+    try {
+      return this.decode(this.instance.exports.zaqaru_stop_at_board(kind, BigInt(target), BigInt(bound)));
+    } finally {
+      this.mounts.progress = null;
+    }
   }
 
   /// Runs to completion; answers the exit status.
@@ -759,6 +861,28 @@ export class Container {
     let end = 0;
     while (all[end] !== 0) end++;
     return text(all.subarray(0, end));
+  }
+
+  /// The pages of the guest block written since the last call, as a bitmap
+  /// (bit `page % 32` of word `page / 32`), copied out; null from a module
+  /// that keeps no such log.
+  written() {
+    const exported = this.instance.exports.zaqaru_written;
+    if (!exported) return null;
+    const pointer = exported();
+    const count = new DataView(this.memory.buffer).getUint32(pointer, true);
+    return new Uint32Array(this.memory.buffer, pointer + 4, count).slice();
+  }
+
+  /// The memory only the guest writes and the memory the kernel never
+  /// writes again, as runs of whole pages, `[start, end)`: `{ guest, frozen }`.
+  pageLayout() {
+    const layout = this.value("layout");
+    const page = (address) => Number(BigInt(address)) / 4096;
+    const runs = (ranges) =>
+      ranges.map(({ start, end }) => [Math.ceil(page(start)), Math.floor(page(end))]).filter(([start, end]) => start < end);
+    const guest = [layout.guest_block, ...(layout.program_region ? [layout.program_region] : [])];
+    return { guest: runs(guest), frozen: runs(layout.frozen ?? []) };
   }
 
   get stackPointer() {

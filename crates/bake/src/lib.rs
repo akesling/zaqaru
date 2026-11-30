@@ -22,7 +22,13 @@ pub const GUEST_ARCHIVE: &str = "libguest.a";
 /// The exports a container module has, and that the host calls.
 pub const RUN_EXPORT: &str = "zaqaru_run";
 pub const STOP_EXPORT: &str = "zaqaru_stop_at";
+/// The container run until its board stands at an instant of the board's
+/// own, and held there.
+pub const BOARD_STOP_EXPORT: &str = "zaqaru_stop_at_board";
 pub const MANIFEST_EXPORT: &str = "manifest";
+/// The pages of the guest block written since the host last asked, for a
+/// debugger's checkpoints.
+pub const WRITTEN_EXPORT: &str = "zaqaru_written";
 /// The module's one mutable global, exported so a snapshot can check it is
 /// at its base between turns.
 pub const STACK_POINTER_EXPORT: &str = "__stack_pointer";
@@ -113,6 +119,12 @@ fn workspace_root() -> Result<PathBuf> {
 /// The image object is written beside the output and removed afterwards; a
 /// failed link leaves it for inspection.
 pub fn link(image: &image::Image, guest: &Guest, output: &Path) -> Result<()> {
+    link_with_exports(image, guest, output, &[])
+}
+
+/// Experimental guests may expose additional entry points without changing the
+/// ordinary container ABI. This does not add any host imports.
+pub fn link_with_exports(image: &image::Image, guest: &Guest, output: &Path, exports: &[&str]) -> Result<()> {
     let object = object::emit(image)?;
     let image_object = output.with_extension("image.o");
     std::fs::write(&image_object, &object)
@@ -128,7 +140,9 @@ pub fn link(image: &image::Image, guest: &Guest, output: &Path) -> Result<()> {
         ])
         .arg(format!("--export={RUN_EXPORT}"))
         .arg(format!("--export={STOP_EXPORT}"))
+        .arg(format!("--export={BOARD_STOP_EXPORT}"))
         .arg(format!("--export={MANIFEST_EXPORT}"))
+        .arg(format!("--export={WRITTEN_EXPORT}"))
         .arg(format!("--export={STACK_POINTER_EXPORT}"))
         .arg(format!("--export={REALLOC_EXPORT}"))
         // Room below the module's own data for a program that states its
@@ -138,6 +152,7 @@ pub fn link(image: &image::Image, guest: &Guest, output: &Path) -> Result<()> {
         .args(layout::link_arguments())
         .arg("-o")
         .arg(output);
+    for export in exports { command.arg(format!("--export={export}")); }
     let linked = command.output().context("running wasm-ld")?;
     ensure!(
         linked.status.success(),

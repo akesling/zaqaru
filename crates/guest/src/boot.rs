@@ -38,6 +38,19 @@ pub const KIND_IDLE: i32 = 1;
 pub const KIND_FINISHED: i32 = 2;
 pub const KIND_STOPPED: i32 = 3;
 
+/// An idle turn's answer: `KIND_IDLE`, and above it how long the host may
+/// leave the container before it has anything to do, in microseconds — at
+/// most [`IDLE_FOREVER`] less one, and [`IDLE_FOREVER`] itself when nothing
+/// is waiting for time at all. A host that waits that long, or until it has
+/// something to deliver, wastes neither a core spinning nor a deadline
+/// sleeping past it.
+pub const IDLE_FOREVER: i64 = 0xFF_FFFF;
+
+fn idle(wait: Option<u64>) -> i32 {
+    let micros = wait.map_or(IDLE_FOREVER, |ns| ((ns / 1000) as i64).min(IDLE_FOREVER - 1));
+    KIND_IDLE | (micros as i32) << 8
+}
+
 /// Runs the container, and answers what happened.
 ///
 /// The first call boots: it reads the command line and environment the
@@ -57,9 +70,12 @@ pub const KIND_STOPPED: i32 = 3;
 /// drives.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zaqaru_run(until: i64) -> i32 {
+    #[cfg(feature = "evolution")]
+    if !crate::evolution::runnable() { return KIND_STOPPED; }
     // SAFETY: one instance, one thread of execution, and the host makes one
     // call at a time.
     let slot = unsafe { &mut *(&raw mut SYSTEM) };
+    crate::abi::between_turns();
     if let Some(status) = unsafe { FINISHED } {
         // A finished container still describes itself.
         if let Some(system) = slot {
@@ -84,13 +100,19 @@ pub unsafe extern "C" fn zaqaru_run(until: i64) -> i32 {
             system.serve();
             return KIND_RUNNING;
         }
+        crate::abi::between_turns();
         match system.turn() {
-            // A plain turn never stops on an instruction.
+            // A plain turn never stops on an instruction; one that moved a
+            // board on stops the run, for the host to see it.
+            Turn::Ran | Turn::Stopped if until >= 0 && system.board_moved() => {
+                system.serve();
+                return KIND_RUNNING;
+            }
             Turn::Ran | Turn::Stopped => {}
             Turn::Idle if until < 0 => {}
             Turn::Idle => {
                 system.serve();
-                return KIND_IDLE;
+                return idle(system.idle_wait());
             }
             Turn::Finished(outcome) => {
                 system.serve();
@@ -134,7 +156,10 @@ pub unsafe extern "C" fn zaqaru_run(until: i64) -> i32 {
 /// As [`zaqaru_run`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zaqaru_stop_at(target: i64) -> i32 {
+    #[cfg(feature = "evolution")]
+    if !crate::evolution::runnable() { return KIND_STOPPED; }
     let slot = unsafe { &mut *(&raw mut SYSTEM) };
+    crate::abi::between_turns();
     if let Some(status) = unsafe { FINISHED } {
         if let Some(system) = slot {
             system.serve();
@@ -153,6 +178,7 @@ pub unsafe extern "C" fn zaqaru_stop_at(target: i64) -> i32 {
     };
     let target = target.max(0) as u64;
     loop {
+        crate::abi::between_turns();
         match system.turn_toward(Some(target)) {
             Turn::Ran | Turn::Idle => {}
             Turn::Stopped => {
@@ -177,6 +203,105 @@ pub unsafe extern "C" fn zaqaru_stop_at(target: i64) -> i32 {
         }
     }
 }
+
+/// How often a run toward the board's instant says where it has got to:
+/// see [`zaqaru_stop_at_board`]. A host with nothing mounted there ignores it.
+const PROGRESS_TURNS: u32 = 16;
+
+/// Runs the container until its board stands at an instant of the
+/// board's own — `kind` 0: just after its `target`th instruction; 1: the
+/// first instruction boundary at or after `target` picoseconds of its
+/// simulated time — and holds it there, as [`zaqaru_stop_at`] holds the
+/// container at a count of its own instructions. The board is held at that
+/// horizon (see `System::hold_board`) from the first turn it exists, so
+/// whatever moves it — its clock, a debugger, the probe — stops there.
+///
+/// The container's count does not name such an instant: an idle container
+/// retires no instructions while the board, moved on at each idle turn
+/// against a recorded clock reading, runs on. So the turns are run as
+/// they come, idle ones too, to the one in which the board arrives.
+///
+/// Answers stopped once it is there; and stopped as well, the board short
+/// of it, when the container has run past `bound` of its own instructions,
+/// or [`STALLED_TURNS`] turns in a row have moved neither the container
+/// nor the board — a board halted for good, a replay whose recording has
+/// run out — so that whoever asks reads where the board did get to. For
+/// reading, not continuing.
+///
+/// # Safety
+/// As [`zaqaru_run`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zaqaru_stop_at_board(kind: i32, target: i64, bound: i64) -> i32 {
+    let slot = unsafe { &mut *(&raw mut SYSTEM) };
+    crate::abi::between_turns();
+    if let Some(status) = unsafe { FINISHED } {
+        if let Some(system) = slot {
+            system.serve();
+        }
+        return finished(status);
+    }
+    let system = match slot {
+        Some(system) => system,
+        None => match boot() {
+            Ok(booted) => slot.insert(booted),
+            Err(status) => {
+                unsafe { FINISHED = Some(status) };
+                return finished(status);
+            }
+        },
+    };
+    let target = target.max(0) as u64;
+    let (instructions, time) = if kind == 0 { (target, u64::MAX) } else { (u64::MAX, target) };
+    let bound = if bound < 0 { u64::MAX } else { bound as u64 };
+    let mut last = None;
+    let mut stalled = 0;
+    let mut turns = 0u32;
+    loop {
+        let hold = system.hold_board(instructions, time);
+        let here = (system.retired(), hold.map(|h| (h.instructions, h.time)));
+        // Where it has got to, every so many turns, for whoever waits on
+        // it: the board's time and instructions, the container's.
+        turns = turns.wrapping_add(1);
+        if turns % PROGRESS_TURNS == 0 {
+            let mut line = String::new();
+            push_decimal(&mut line, hold.map_or(0, |h| h.time) as i64);
+            line.push(' ');
+            push_decimal(&mut line, hold.map_or(0, |h| h.instructions) as i64);
+            line.push(' ');
+            push_decimal(&mut line, system.retired() as i64);
+            let _ = HostStore::default().write(&[b"zaqaru", b"progress"], line.as_bytes());
+        }
+        stalled = if last == Some(here) { stalled + 1 } else { 0 };
+        last = Some(here);
+        if hold.is_some_and(|h| h.there) || system.retired() > bound || stalled >= STALLED_TURNS {
+            system.serve();
+            return KIND_STOPPED;
+        }
+        crate::abi::between_turns();
+        match system.turn_toward(None) {
+            Turn::Ran | Turn::Idle | Turn::Stopped => {}
+            Turn::Finished(outcome) => {
+                system.serve();
+                report_statistics(system);
+                let status = match outcome {
+                    Exit::Status(status) => status,
+                    other => {
+                        let mut message = String::from("guest: the container stopped: ");
+                        describe(&other, &mut message);
+                        report_to(&mut system.current().kernel, &message);
+                        UNIMPLEMENTED
+                    }
+                };
+                unsafe { FINISHED = Some(status) };
+                return finished(status);
+            }
+        }
+    }
+}
+
+/// How many turns in a row may move neither the container nor its board
+/// before [`zaqaru_stop_at_board`] takes it that nothing will.
+const STALLED_TURNS: u32 = 100_000;
 
 fn finished(status: i32) -> i32 {
     KIND_FINISHED | (status & 0xff) << 8
@@ -256,6 +381,34 @@ pub unsafe extern "C" fn manifest() -> i32 {
         bytes
     });
     text.as_ptr() as usize as i32
+}
+
+/// The pages of the guest block written since the last call, for a host
+/// that keeps checkpoints of memory: a page this leaves out holds what it
+/// held at the previous call, so a checkpoint need compare only these and
+/// the module's own memory outside the block.
+///
+/// Answers the address of a `u32` count of words, then that many `u32`
+/// words of bitmap, bit `page % 32` of word `page / 32`. The buffer is
+/// reused, so it is good until the next call. The first call's answer
+/// covers everything since boot.
+///
+/// # Safety
+/// As [`zaqaru_run`]: between turns, one call at a time.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zaqaru_written() -> i32 {
+    static mut WORDS: Vec<u64> = Vec::new();
+    static mut ANSWER: Vec<u32> = Vec::new();
+    let words = unsafe { &mut *(&raw mut WORDS) };
+    let answer = unsafe { &mut *(&raw mut ANSWER) };
+    cpu::space::take_written(words);
+    answer.clear();
+    answer.push((words.len() * 2) as u32);
+    for word in words.iter() {
+        answer.push(*word as u32);
+        answer.push((*word >> 32) as u32);
+    }
+    answer.as_ptr() as usize as i32
 }
 
 /// Whether the host asked for a run without the bytecode accelerator.

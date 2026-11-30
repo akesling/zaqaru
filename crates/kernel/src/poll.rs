@@ -325,6 +325,17 @@ impl<S: crate::abi::Store, M: crate::machine::Machine> crate::syscall::Kernel<'_
                 true => 0,
                 false => event::IN | event::RDNORM,
             },
+            // Readable once it has expired, which `Timers::observe` counts
+            // when the clock is read.
+            Backing::Timer(id) => match self.timers.borrow().readable(id) {
+                true => event::IN | event::RDNORM,
+                false => 0,
+            },
+            // `usbfs` says a URB is ready to reap as writable.
+            Backing::Usb(id) => match self.usb.borrow().reapable(id) {
+                true => event::OUT | event::WRNORM,
+                false => 0,
+            },
         };
         let always = event::ERR | event::HUP | event::NVAL;
         ready & (interest | always)
@@ -909,6 +920,23 @@ impl<S: crate::abi::Store, M: crate::machine::Machine> crate::syscall::Kernel<'_
 
     /// The monotonic clock in nanoseconds, or `None` when none is mounted.
     pub(crate) fn monotonic(&mut self) -> Option<u64> {
+        let host = self.host_monotonic()?;
+        // Absolute deadlines come from the vDSO, whose timebase can run a
+        // little ahead of the host before its slew brings it back (see
+        // `vdso::Timebase::next`). A deadline is judged by the clock it was
+        // computed from, so a wait does not outlast its timeout by however
+        // far ahead the guest's clock read.
+        if self.timebase.usable != 0
+            && let Some(tcb) = self.machine.tcb()
+        {
+            return Some(host.max(self.timebase.at(tcb.timestamp(), true)));
+        }
+        Some(host)
+    }
+
+    /// The host's monotonic clock as the store answers it: what the
+    /// container's timebase is sampled from.
+    pub(crate) fn host_monotonic(&mut self) -> Option<u64> {
         let mut bytes = Vec::new();
         if self.store.read(crate::paths::TIME_MONOTONIC, &mut bytes)
             != crate::abi::StoreOutcome::Present
@@ -919,7 +947,11 @@ impl<S: crate::abi::Store, M: crate::machine::Machine> crate::syscall::Kernel<'_
         // so a deadline and a `CLOCK_MONOTONIC` the guest reads itself
         // cannot disagree about what time it is.
         let nanoseconds = crate::syscall::parse_nanoseconds(&bytes)?;
-        u64::try_from(nanoseconds).ok()
+        let now = u64::try_from(nanoseconds).ok()?;
+        // Every reading moves the timers on, so one that has expired is
+        // readable to whoever looks next.
+        self.timers.borrow_mut().observe(now);
+        Some(now)
     }
 
     /// Whether a deadline has passed.
