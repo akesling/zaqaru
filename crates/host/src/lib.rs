@@ -34,6 +34,7 @@ const STATUS_OK: i32 = 0;
 const STATUS_ABSENT: i32 = 1;
 const STATUS_INVALID_PATH: i32 = -7;
 const STATUS_OTHER: i32 = -9;
+const STATUS_INVALID_ARGUMENT: i32 = -10;
 /// Rust's shadow stack pointer, the module's one mutable global.
 const STACK_POINTER_EXPORT: &str = "__stack_pointer";
 const MEMORY_EXPORT: &str = "memory";
@@ -337,7 +338,14 @@ fn define_store_imports(linker: &mut wasmtime::Linker<MountTable>) -> Result<()>
                 Err(message) => return answer(&mut caller, &memory, ret, STATUS_INVALID_PATH, message.as_bytes()),
             };
             match caller.data_mut().read(&segments) {
-                Ok(Some(bytes)) => answer(&mut caller, &memory, ret, STATUS_OK, &bytes),
+                // The stores here are raw, and a raw answer crosses as CBOR
+                // bytes: the guest's side turns any value back into raw
+                // bytes, so bytes are the one shape that loses nothing.
+                Ok(Some(bytes)) => {
+                    let mut encoded = Vec::with_capacity(bytes.len() + 9);
+                    kernel::cbor::bytes(&bytes, &mut encoded);
+                    answer(&mut caller, &memory, ret, STATUS_OK, &encoded)
+                }
                 Ok(None) => answer(&mut caller, &memory, ret, STATUS_ABSENT, &[]),
                 Err(message) => answer(&mut caller, &memory, ret, STATUS_OTHER, message.as_bytes()),
             }
@@ -359,7 +367,13 @@ fn define_store_imports(linker: &mut wasmtime::Linker<MountTable>) -> Result<()>
                 Ok(segments) => segments,
                 Err(message) => return answer(&mut caller, &memory, ret, STATUS_INVALID_PATH, message.as_bytes()),
             };
-            let payload = read_bytes(&caller, &memory, data, data_length)?;
+            let encoded = read_bytes(&caller, &memory, data, data_length)?;
+            // What the guest wrote, as the raw bytes the stores here keep.
+            let mut payload = Vec::with_capacity(encoded.len());
+            if let Err(why) = kernel::cbor::to_raw(&encoded, &mut payload) {
+                let message = format!("the payload is not the CBOR the manifest declares: {why}");
+                return answer(&mut caller, &memory, ret, STATUS_INVALID_ARGUMENT, message.as_bytes());
+            }
             match caller.data_mut().write(&segments, &payload) {
                 Ok(result_path) => {
                     let joined = join(&result_path);

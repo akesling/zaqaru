@@ -221,3 +221,103 @@ transcript (`fw --record`) shows why, and it's all encoding:
   absent.
 
 So stage 3 is the one that makes `fw` work, not just a nicety.
+
+## Stage 3: payloads in CBOR
+
+**What changed.** The manifest declares `application/cbor`, in Value v1's
+`structfs-cbor/1` profile. The kernel didn't change at all. Its stores
+still speak raw bytes, and the translation lives at the boundary, in one
+module (`crates/kernel/src/cbor.rs`) that both sides use:
+
+- **Guest writes** are encoded by what their path carries
+  (`crates/guest/src/abi.rs`, `encode`):
+  - bytes for the console, `iso/net` and `services/usb`;
+  - the JSON document the kernel built, transcoded into the CBOR value it
+    spells, for `iso/self/interface` and Server Protocol responses;
+  - an integer for `iso/shutdown/complete`;
+  - text (or bytes, if it isn't UTF-8) for everything else.
+- **Answers** are normalized into the kernel's raw convention, whatever
+  shape they arrive in (`cbor::to_raw`):
+  - bytes and text as their bytes;
+  - an integer as decimal text;
+  - a boolean as `1`/`0`;
+  - null as absent;
+  - an array or map as JSON text.
+
+  So the kernel reads `fw`'s typed answers and our own hosts' raw ones the
+  same way.
+- **zaqaru's own hosts** keep their raw stores. At the import, they decode
+  each write with the same `to_raw` and answer each read as a CBOR byte
+  string (the Rust host depends on `zaqaru-kernel` for it, and the JS host
+  has a port in `web/zaqaru.js` held to the same vectors by
+  `web/cbor.test.mjs`).
+  - Tapes and saved snapshots don't change: they hold raw answers, as
+    before.
+
+**[zaqaru] The exit status was never written.** `docs/architecture.md`,
+`crates/host/src/lib.rs` and a comment in `syscall.rs` all said the status
+"also arrives through the store at `/iso/shutdown/complete`". Nothing
+wrote it; `paths::SHUTDOWN_COMPLETE` had no users. Every place a run can
+end now goes through one `finish`, which writes it. Under `fw` this is
+what decides the exit code.
+
+**Tests.** The Rust suite passes (only the two known GCC 14 failures),
+including the 10 container tests, which exercise the transcoded interface
+and Server Protocol answers end to end. The CBOR module has 9 tests,
+including the profile's own example documents. JS smoke test 81/81; page
+unit tests 94/94 with the 4 new CBOR ones.
+
+**[featherweight] It runs.** The fixture container (a static C program
+that forks, pipes, and opens a missing file) under the published `fw`
+0.5.0:
+
+```
+$ fw --memory-limit 1G run b.json
+child said 13999993000000 and exited 4; 2 args
+open of a missing file: failed
+```
+
+A program that returns 3 makes `fw` exit 3, the same as `zaqaru run`.
+With `"config": {"container": {"trace": 1}}` in the assembly, the `config`
+grant turns the syscall trace on, and each line arrives in `fw`'s log as
+`[debug] container: [1] brk(…) = 84803584`. Unwired grants
+(`services/telemetry/*`, `services/usb/*`) are refused with
+`permission_denied`, and the kernel carries on, as it does when our own
+hosts mount nothing there.
+
+**[featherweight] `stdio` defaults to `null`, silently.** The first run
+"succeeded" with no output at all. The block wrote its stdout correctly
+(the transcript has the bytes), but an assembly's block gets
+`stdio: null` unless it says `"stdio": "host"`. For `fw run` of a
+one-block assembly whose public block writes to `iso/console/tx`, a
+warning or a `host` default for the public block would have saved a
+detour through `--record`.
+
+**[featherweight] `fw --record --record-effects` is excellent for
+this.** One transcript line per boundary operation, with the decoded
+answer and the outcome, found both problems above in minutes. It's the
+same idea as zaqaru's tape, with typed outcomes ours lacks.
+
+**[featherweight / zaqaru] Logs are messages there and a stream here.**
+The kernel writes newline-terminated lines to `iso/log/*`, because our
+hosts concatenate writes into one stream. `fw` treats each write as a
+message and adds its own line break, so the trace comes out double-spaced.
+The fix is ours: strip the newline for `iso/log`, and have our hosts add
+it back when they keep a stream. It's cosmetic, so not done yet.
+
+**[featherweight] Reads of an unwired `iso/net` are answered absent, not
+refused.** As in stage 2: the kernel polls `iso/net/events` every slice,
+`fw` answers "nothing yet" each time, and the kernel believes it has a
+quiet network edge. Stage 4 moves the network to `services/network`,
+which is refused properly when it isn't granted.
+
+**[featherweight] Ask 5 (raw bytes), revisited.** The per-path shape table
+in `encode` is the cost of one format per Block. It is small (four rules)
+and it lives at the boundary, so it hasn't spread into the kernel. A
+per-subtree format declaration would make it unnecessary, but now that
+it exists, this is a minor ask, not a blocker.
+
+**[zaqaru] Floats differ by host.** A float inside a Server Protocol
+answer is rendered by Rust's `Display` on one host and JS's `String` on
+the other (`1e21` vs `1000000000000000000000`). Nothing the kernel serves
+contains a float today.

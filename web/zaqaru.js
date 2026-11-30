@@ -25,7 +25,132 @@ export const KIND = { RUNNING: 0, IDLE: 1, FINISHED: 2, STOPPED: 3 };
 /// The binding's statuses that the host answers (spec 11, *Status codes*).
 /// The mounts answer errors as messages and nothing more, so every error
 /// crosses as "other".
-const STATUS = { OK: 0, ABSENT: 1, INVALID_PATH: -7, OTHER: -9 };
+const STATUS = { OK: 0, ABSENT: 1, INVALID_PATH: -7, OTHER: -9, INVALID_ARGUMENT: -10 };
+
+// Payloads cross in CBOR (StructFS Value v1's `structfs-cbor/1`), as the
+// container's manifest declares, and the stores here are raw — the same
+// split, and the same translation, as `crates/kernel/src/cbor.rs`: a raw
+// answer crosses as CBOR bytes, and a value written is turned into raw
+// bytes — bytes and text as themselves, an integer as decimal text, a
+// boolean as 1 or 0, null as nothing, and an array or map as JSON text with
+// any bytes in it as base64.
+
+/// Raw bytes as a CBOR byte string.
+export function cborBytes(data) {
+  const length = data.length;
+  let header;
+  if (length < 24) header = [0x40 | length];
+  else if (length < 0x100) header = [0x58, length];
+  else if (length < 0x10000) header = [0x59, length >>> 8, length & 0xff];
+  else header = [0x5a, length >>> 24, (length >>> 16) & 0xff, (length >>> 8) & 0xff, length & 0xff];
+  const out = new Uint8Array(header.length + length);
+  out.set(header);
+  out.set(data, header.length);
+  return out;
+}
+
+/// One CBOR item as the stores' raw bytes, or null for a CBOR null. Throws
+/// on anything the profile refuses.
+export function cborToRaw(cbor) {
+  const reader = new CborReader(cbor);
+  const first = cbor[0];
+  let raw;
+  if (first === 0xf6) {
+    reader.at = 1;
+    raw = null;
+  } else if (first === 0xf4 || first === 0xf5) {
+    reader.at = 1;
+    raw = bytes(first === 0xf5 ? "1" : "0");
+  } else {
+    const major = first >> 5;
+    if (major === 2 || major === 3) {
+      const length = Number(reader.argument());
+      raw = reader.take(length);
+      if (major === 3) strict.decode(raw);
+    } else if (major === 0 || major === 1) {
+      raw = bytes(String(reader.integer()));
+    } else {
+      raw = bytes(reader.json(0));
+    }
+  }
+  if (reader.at !== cbor.length) throw "trailing bytes after the CBOR item";
+  return raw;
+}
+
+class CborReader {
+  constructor(bytes) {
+    this.bytes = bytes;
+    this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    this.at = 0;
+  }
+  take(length) {
+    if (this.at + length > this.bytes.length) throw "a CBOR item longer than what holds it";
+    const taken = this.bytes.subarray(this.at, this.at + length);
+    this.at += length;
+    return taken;
+  }
+  /// A head's argument, as a BigInt; the major type is the caller's.
+  argument() {
+    const low = this.take(1)[0] & 0x1f;
+    if (low < 24) return BigInt(low);
+    const width = { 24: 1, 25: 2, 26: 4, 27: 8 }[low];
+    if (width === undefined) throw low === 31 ? "an indefinite length, which the profile refuses" : "a reserved CBOR argument width";
+    let value = 0n;
+    for (const byte of this.take(width)) value = (value << 8n) | BigInt(byte);
+    return value;
+  }
+  integer() {
+    const major = this.bytes[this.at] >> 5;
+    const argument = this.argument();
+    if (major === 0) return argument;
+    if (argument > 0x7fffffffffffffffn) throw "a negative integer below the profile's range";
+    return -1n - argument;
+  }
+  float() {
+    const first = this.take(1)[0];
+    if (first === 0xfb) return this.view.getFloat64(this.take(8).byteOffset - this.bytes.byteOffset);
+    if (first === 0xfa) return this.view.getFloat32(this.take(4).byteOffset - this.bytes.byteOffset);
+    if (first === 0xf9) {
+      const bits = this.view.getUint16(this.take(2).byteOffset - this.bytes.byteOffset);
+      const sign = bits & 0x8000 ? -1 : 1, exponent = (bits >> 10) & 0x1f, fraction = bits & 0x3ff;
+      if (exponent === 0) return sign * fraction * 2 ** -24;
+      if (exponent === 31) return fraction ? NaN : sign * Infinity;
+      return sign * (1 + fraction / 1024) * 2 ** (exponent - 15);
+    }
+    throw "a CBOR simple value the profile does not allow";
+  }
+  /// One item, rendered as JSON text.
+  json(depth) {
+    if (depth > 64) throw "CBOR nested deeper than the boundary follows";
+    const first = this.bytes[this.at];
+    if (first === undefined) throw "CBOR that ends early";
+    if (first === 0xf4 || first === 0xf5 || first === 0xf6) {
+      this.at++;
+      return first === 0xf4 ? "false" : first === 0xf5 ? "true" : "null";
+    }
+    const major = first >> 5;
+    if (major === 7) {
+      const value = this.float();
+      return Number.isFinite(value) ? String(value) : "null";
+    }
+    if (major === 6) throw "a CBOR tag, which the profile refuses";
+    if (major === 0 || major === 1) return String(this.integer());
+    const argument = Number(this.argument());
+    if (major === 2) return JSON.stringify(toBase64(this.take(argument)));
+    if (major === 3) return JSON.stringify(strict.decode(this.take(argument)));
+    const parts = [];
+    for (let i = 0; i < argument; i++) {
+      if (major === 4) {
+        parts.push(this.json(depth + 1));
+        continue;
+      }
+      if (this.bytes[this.at] >> 5 !== 3) throw "a map key that is not text";
+      const key = strict.decode(this.take(Number(this.argument())));
+      parts.push(`${JSON.stringify(key)}:${this.json(depth + 1)}`);
+    }
+    return major === 4 ? `[${parts.join(",")}]` : `{${parts.join(",")}}`;
+  }
+}
 
 export function text(bytes) {
   return decoder.decode(bytes);
@@ -741,12 +866,18 @@ export class Container {
         const answer = this.mounts.read(segments);
         if (answer.error !== undefined) return this.answer(ret, STATUS.OTHER, bytes(answer.error));
         if (answer.ok === null) return this.answer(ret, STATUS.ABSENT, new Uint8Array());
-        return this.answer(ret, STATUS.OK, answer.ok);
+        return this.answer(ret, STATUS.OK, cborBytes(answer.ok));
       },
       write: (path, pathLength, data, dataLength, ret) => {
         const segments = this.readPath(path, pathLength);
         if (segments === null) return this.answer(ret, STATUS.INVALID_PATH, bytes("a path is UTF-8 with no empty segment"));
-        const answer = this.mounts.write(segments, this.readBytes(data, dataLength));
+        let payload;
+        try {
+          payload = cborToRaw(this.readBytes(data, dataLength)) ?? new Uint8Array();
+        } catch (why) {
+          return this.answer(ret, STATUS.INVALID_ARGUMENT, bytes(`the payload is not the CBOR the manifest declares: ${why}`));
+        }
+        const answer = this.mounts.write(segments, payload);
         if (answer.error !== undefined) return this.answer(ret, STATUS.OTHER, bytes(answer.error));
         // The result path, which the guest does not read; answered anyway
         // so the record is what the binding says it is.

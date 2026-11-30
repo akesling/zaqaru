@@ -88,8 +88,7 @@ pub unsafe extern "C" fn zaqaru_run(until: i64) -> i32 {
         None => match boot() {
             Ok(booted) => slot.insert(booted),
             Err(status) => {
-                unsafe { FINISHED = Some(status) };
-                return finished(status);
+                return finish(status);
             }
         },
     };
@@ -135,8 +134,7 @@ pub unsafe extern "C" fn zaqaru_run(until: i64) -> i32 {
                         UNIMPLEMENTED
                     }
                 };
-                unsafe { FINISHED = Some(status) };
-                return finished(status);
+                return finish(status);
             }
         }
     }
@@ -171,8 +169,7 @@ pub unsafe extern "C" fn zaqaru_stop_at(target: i64) -> i32 {
         None => match boot() {
             Ok(booted) => slot.insert(booted),
             Err(status) => {
-                unsafe { FINISHED = Some(status) };
-                return finished(status);
+                return finish(status);
             }
         },
     };
@@ -197,8 +194,7 @@ pub unsafe extern "C" fn zaqaru_stop_at(target: i64) -> i32 {
                         UNIMPLEMENTED
                     }
                 };
-                unsafe { FINISHED = Some(status) };
-                return finished(status);
+                return finish(status);
             }
         }
     }
@@ -245,8 +241,7 @@ pub unsafe extern "C" fn zaqaru_stop_at_board(kind: i32, target: i64, bound: i64
         None => match boot() {
             Ok(booted) => slot.insert(booted),
             Err(status) => {
-                unsafe { FINISHED = Some(status) };
-                return finished(status);
+                return finish(status);
             }
         },
     };
@@ -292,8 +287,7 @@ pub unsafe extern "C" fn zaqaru_stop_at_board(kind: i32, target: i64, bound: i64
                         UNIMPLEMENTED
                     }
                 };
-                unsafe { FINISHED = Some(status) };
-                return finished(status);
+                return finish(status);
             }
         }
     }
@@ -302,6 +296,18 @@ pub unsafe extern "C" fn zaqaru_stop_at_board(kind: i32, target: i64, bound: i64
 /// How many turns in a row may move neither the container nor its board
 /// before [`zaqaru_stop_at_board`] takes it that nothing will.
 const STALLED_TURNS: u32 = 100_000;
+
+/// The container has ended with `status`: kept, so later calls answer the
+/// same, and written to `iso/shutdown/complete`, where an Isotope host
+/// reads it — a write there takes precedence over what `run` returns,
+/// wherever a host has both. Once, at the end, and never again.
+fn finish(status: i32) -> i32 {
+    unsafe { FINISHED = Some(status) };
+    let mut decimal = String::new();
+    push_decimal(&mut decimal, i64::from(status));
+    let _ = HostStore::default().write(paths::SHUTDOWN_COMPLETE, decimal.as_bytes());
+    finished(status)
+}
 
 fn finished(status: i32) -> i32 {
     KIND_FINISHED | (status & 0xff) << 8

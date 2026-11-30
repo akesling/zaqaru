@@ -23,6 +23,7 @@
 
 pub mod abi;
 pub mod board;
+pub mod cbor;
 pub mod errno;
 
 /// Whether the module's allocator zeroes what it frees. Set by the kernel

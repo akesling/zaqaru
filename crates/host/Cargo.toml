@@ -10,6 +10,9 @@ name = "host"
 
 [dependencies]
 wasmtime = "48.0.1"
+# The boundary's CBOR, from the side that writes it: one translation in
+# both directions, so the guest and this host cannot disagree about it.
+kernel = { package = "zaqaru-kernel", path = "../kernel" }
 # For `SIGINT`. The host has to notice Ctrl-C to turn it into the
 # container's own `SIGTERM`, and a signal handler is the only way a process
 # is told about one.
