@@ -6,9 +6,9 @@ fn annotation_imports_become_local_traps_with_valid_function_indices() {
     let input = wat::parse_str(
         r#"(module
       (import "weval" "read.reg" (func (param i64) (result i64)))
-      (import "env" "ll_read" (func (param i32)))
+      (import "structfs" "read" (func (param i32)))
       (import "weval" "pop.context" (func))
-      (import "env" "ll_write" (func (param i32 i32)))
+      (import "structfs" "write" (func (param i32 i32)))
       (table 1 funcref) (elem (i32.const 0) 4)
       (func (export "run") i32.const 1 call 1 i32.const 2 i32.const 3 call 3 call 2)
     )"#,
@@ -27,8 +27,8 @@ fn annotation_imports_become_local_traps_with_valid_function_indices() {
     assert_eq!(
         imports,
         [
-            ("env".into(), "ll_read".into()),
-            ("env".into(), "ll_write".into())
+            ("structfs".into(), "read".into()),
+            ("structfs".into(), "write".into())
         ]
     );
     // Idempotence also checks already-generated modules with no annotations.
@@ -39,7 +39,7 @@ fn annotation_imports_become_local_traps_with_valid_function_indices() {
 fn duplicate_store_import_does_not_satisfy_two_import_contract() {
     let input = wat::parse_str(
         r#"(module
-      (import "env" "ll_read" (func)) (import "env" "ll_read" (func))
+      (import "structfs" "read" (func)) (import "structfs" "read" (func))
     )"#,
     )
     .unwrap();

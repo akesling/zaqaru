@@ -102,7 +102,7 @@ fixtures and normalizes artifacts; checkpointing and compilation run inside Wasm
 * Snapshot data and the stack pointer become the initial state of a generated
   module. Unsupported state models are rejected. Function table slot identities
   remain stable; compiler-only imports become local traps. Runtime executors import
-  exactly `env.ll_read` and `env.ll_write`.
+  exactly `structfs.read` and `structfs.write`.
 * An optimizer Block with exactly `structfs.read` and `structfs.write`. Writing
   `executable` or `compile` creates a `results/N` value; reading it returns Wasm
   bytes as base64. It uses the existing server protocol and browser binding.

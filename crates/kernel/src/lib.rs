@@ -7,7 +7,7 @@
 //! - **upward**, the Linux syscall ABI: the interpreter's run loop
 //!   ([`run`]) stops at a `syscall`, hands the kernel six registers, and
 //!   writes one back;
-//! - **downward**, a single `ll-store` pair under `/iso`, which is the
+//! - **downward**, a single `read`/`write` store pair under `/iso`, which is the
 //!   entire host interface — see [`abi`].
 //!
 //! Between them there is no host crossing at all. A `read` of a file in the

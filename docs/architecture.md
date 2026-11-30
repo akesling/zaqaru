@@ -15,8 +15,10 @@ A container module is two things linked by `wasm-ld`:
   the FPU compiled for `wasm32-unknown-unknown`. It is the same in every
   container and is embedded in the `zaqaru` binary.
 
-The module imports two functions: `ll_read` and `ll_write`, the store,
-the whole host interface. It exports `zaqaru_run(until)`, which boots on
+The module imports two functions, `structfs.read` and `structfs.write`:
+the store, the whole host interface. It exports Isotope's core-wasm
+Block entry points — `run()`, which runs the container to completion and
+answers its status, and `manifest` — and beside them `zaqaru_run(until)`, which boots on
 its first call and runs the container until it has retired `until`
 instructions, finished, or idled once (a negative target runs to
 completion); `zaqaru_stop_at(target)`, which runs to exactly that
@@ -24,9 +26,8 @@ instruction and holds the machine there for reading;
 `zaqaru_stop_at_board(kind, target, bound)`, which does the same for an
 instant of the board's own — its instruction count or its simulated time,
 which the container's count does not name, since an idle container
-retires nothing while its board runs on; `cabi_realloc`,
-which the host calls to place the bytes a read returns; `manifest`, the
-isotope Block's declaration of the store it serves; and its one mutable
+retires nothing while its board runs on; `block_alloc`,
+which the host calls to place the bytes a read returns; and its one mutable
 global, the shadow stack pointer, so a host can check it is at its base
 between calls. Between calls nothing is on the wasm stack, so linear
 memory is the whole machine: a snapshot is a copy of it, and a restore is
@@ -168,14 +169,19 @@ An idle server costs nothing.
 
 Two imports, path-routed:
 
-```
-ll_read (path: list<list<u8>>)              -> result<option<list<u8>>, string>
-ll_write(path: list<list<u8>>, data: list<u8>) -> result<list<list<u8>>, string>
+```wat
+(import "structfs" "read"  (func (param $path i32) (param $path_len i32)
+                                 (param $ret i32) (result i32)))
+(import "structfs" "write" (func (param $path i32) (param $path_len i32)
+                                 (param $data i32) (param $data_len i32)
+                                 (param $ret i32) (result i32)))
 ```
 
-The shapes are the canonical component ABI's, so the module can be
-wrapped as a component mechanically. The host places the bytes a read
-returns by calling the guest's `cabi_realloc` into a bump arena that
+The shapes are Isotope's core-wasm binding (spec 11), the one wasm
+binding featherweight's runtime speaks. A path crosses as its segments
+joined with `/`; each call answers a status (0 ok, 1 absent, negative an
+error) and fills an eight-byte ret record. The host places the bytes it
+returns by calling the guest's `block_alloc`, into a bump arena that
 lives for one syscall.
 
 The paths a container uses: `/iso/console/{stdout,stderr}`,

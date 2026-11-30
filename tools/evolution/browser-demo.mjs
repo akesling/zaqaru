@@ -52,7 +52,7 @@ function sparse(memory) {
 async function executor(bytes, mounts) {
   const module = await WebAssembly.compile(bytes);
   check(JSON.stringify(WebAssembly.Module.imports(module).map(i => `${i.module}.${i.name}`).sort()) ===
-    JSON.stringify(['env.ll_read', 'env.ll_write']), 'executor imports exceeded the store ABI');
+    JSON.stringify(['structfs.read', 'structfs.write']), 'executor imports exceeded the store ABI');
   return Container.instantiate(module, mounts);
 }
 

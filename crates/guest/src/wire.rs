@@ -1,37 +1,49 @@
-//! The canonical ABI's wire shapes for the two host imports.
+//! The core-wasm binding's wire shapes for the two host imports.
 //!
 //! Target-independent on purpose: the layouts are a contract with the host,
 //! and a contract is checked natively, in the unit tests below, against
 //! literals written from the specification rather than against the
 //! constants the code itself uses.
 
-/// The canonical ABI numbers a variant's cases in declaration order, and
-/// `option` is declared `none | some`.
-pub const OPTION_NONE: u32 = 0;
-pub const OPTION_SOME: u32 = 1;
+/// The statuses a call answers (Isotope spec 11, *Status codes*): `0` for
+/// success, `1` for a read of a path that holds nothing, and a negative
+/// number for an error, carrying the protocol's error taxonomy.
+pub const STATUS_OK: i32 = 0;
+pub const STATUS_ABSENT: i32 = 1;
 
-/// One `list<u8>`: a pointer into linear memory and a length in bytes.
+/// The negative statuses, in the spec's table. A status this does not name
+/// is still an error; the binding says to treat an unknown negative number
+/// as one, with its message as the only explanation.
+pub const STATUS_NOT_FOUND: i32 = -1;
+pub const STATUS_FORBIDDEN: i32 = -2;
+pub const STATUS_CONFLICT: i32 = -3;
+pub const STATUS_UNAVAILABLE: i32 = -4;
+pub const STATUS_DEADLINE: i32 = -5;
+pub const STATUS_CANCELLED: i32 = -6;
+pub const STATUS_INVALID_PATH: i32 = -7;
+pub const STATUS_RESOURCE_LIMIT: i32 = -8;
+pub const STATUS_OTHER: i32 = -9;
+pub const STATUS_INVALID_ARGUMENT: i32 = -10;
+
+/// The ret record a call names: eight bytes, four-byte aligned, the
+/// `(pointer, length)` of what the host placed in guest memory.
 ///
-/// The layout is the wire format, so the representation is pinned rather
-/// than left to the compiler.
-#[repr(C)]
+/// One shape for every answer. What the bytes *are* depends on the status:
+/// the data on a successful read, the result path on a successful write, a
+/// diagnostic on an error, and nothing at all — a zeroed record — on an
+/// absent read. The layout is the wire format, so the representation is
+/// pinned rather than left to the compiler.
+#[repr(C, align(4))]
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub struct Slice {
+pub struct Ret {
     pub pointer: u32,
     pub length: u32,
 }
 
-impl Slice {
-    pub fn of(bytes: &[u8]) -> Self {
-        Self {
-            pointer: bytes.as_ptr() as usize as u32,
-            length: bytes.len() as u32,
-        }
-    }
-
+impl Ret {
     /// # Safety
-    /// The slice must name live bytes in this module's linear memory — which
-    /// is what the host writes there, and what `Slice::of` produces.
+    /// The record must name live bytes in this module's linear memory —
+    /// which is what the host writes there.
     pub unsafe fn as_bytes<'a>(self) -> &'a [u8] {
         if self.length == 0 {
             return &[];
@@ -42,73 +54,16 @@ impl Slice {
     }
 }
 
-/// `ll_read`'s return area: sixteen bytes, four-byte aligned.
+/// A path as the binding carries it: the segments joined with `/`.
 ///
-/// The two arms of a `result` occupy the *same* twelve bytes, so this is a
-/// union with a discriminant in front and is written as one. Naming three
-/// fixed fields would silently encode the `ok` arm's shape and hand back
-/// nonsense for the other — the `err` arm's string starts where the `ok`
-/// arm's inner discriminant is.
-///
-/// - `[0]` outer discriminant: `0` = ok, `1` = err.
-/// - on ok, `[4]` is the `option`'s discriminant (`0` = none, `1` = some,
-///   the canonical ABI's declaration order) and `[8..16]` the bytes'
-///   `(pointer, length)`.
-/// - on err, `[4..12]` is the message's `(pointer, length)`.
-///
-/// The one-byte discriminants sit in four-byte slots because that is the
-/// canonical ABI's padding rule, not because it is tidier.
-#[repr(C, align(4))]
-#[derive(Clone, Copy, Default)]
-pub struct ReadResult {
-    pub discriminant: u32,
-    pub arm: [u32; 3],
-}
-
-impl ReadResult {
-    pub fn is_error(&self) -> bool {
-        self.discriminant != 0
-    }
-
-    /// The bytes, on `ok(some)`. `None` covers both `ok(none)` and `err`, so
-    /// callers that care about the difference must ask [`Self::is_error`]
-    /// first.
-    pub fn value(&self) -> Option<Slice> {
-        if self.is_error() || self.arm[0] != OPTION_SOME {
-            return None;
+/// Lossless because a segment of a valid path never contains `/`; the host
+/// validates, and a malformed path is [`STATUS_INVALID_PATH`].
+pub fn join(path: &[&[u8]], into: &mut Vec<u8>) {
+    for (index, segment) in path.iter().enumerate() {
+        if index > 0 {
+            into.push(b'/');
         }
-        Some(Slice {
-            pointer: self.arm[1],
-            length: self.arm[2],
-        })
-    }
-
-    /// The diagnostic string, on `err`. A diagnostic, never an errno: what a
-    /// store failure means to the guest is decided by the syscall row that
-    /// provoked it.
-    pub fn error(&self) -> Option<Slice> {
-        self.is_error().then_some(Slice {
-            pointer: self.arm[0],
-            length: self.arm[1],
-        })
-    }
-}
-
-/// `ll_write`'s return area: twelve bytes, and a union for the same reason.
-///
-/// - `[0]` discriminant: `0` = ok, `1` = err.
-/// - `[4..12]` a `(pointer, length)`: the result path's element array on ok,
-///   the message on err.
-#[repr(C, align(4))]
-#[derive(Clone, Copy, Default)]
-pub struct WriteResult {
-    pub discriminant: u32,
-    pub payload: Slice,
-}
-
-impl WriteResult {
-    pub fn is_error(&self) -> bool {
-        self.discriminant != 0
+        into.extend_from_slice(segment);
     }
 }
 
@@ -116,78 +71,49 @@ impl WriteResult {
 mod tests {
     use super::*;
 
-    // The layouts are pinned against literals written from the specification, not
-    // against the constants the code itself uses. Two sides that derive their
-    // expectations from one definition cannot detect that the definition is
-    // wrong; the host writes these offsets independently, so this is where the
-    // two are made to agree with something outside both.
+    // The layouts are pinned against literals written from the specification,
+    // not against the constants the code itself uses. Two sides that derive
+    // their expectations from one definition cannot detect that the
+    // definition is wrong; the host writes these offsets independently, so
+    // this is where the two are made to agree with something outside both.
 
+    /// `ret_ptr names 8 bytes of guest memory, 4-aligned, little-endian:
+    /// offset 0: u32 ptr, offset 4: u32 len`.
     #[test]
-    fn a_list_lowers_to_a_pointer_and_a_length() {
-        assert_eq!(core::mem::size_of::<Slice>(), 8);
-        assert_eq!(core::mem::align_of::<Slice>(), 4);
-    }
-
-    /// `result<option<list<u8>>, string>`: a one-byte discriminant padded to the
-    /// payload's four-byte alignment, then a twelve-byte union.
-    #[test]
-    fn the_read_return_area_is_sixteen_bytes() {
-        assert_eq!(core::mem::size_of::<ReadResult>(), 16);
-        assert_eq!(core::mem::align_of::<ReadResult>(), 4);
-        assert_eq!(core::mem::offset_of!(ReadResult, discriminant), 0);
-        assert_eq!(core::mem::offset_of!(ReadResult, arm), 4);
-    }
-
-    /// `result<list<list<u8>>, string>`: the same discriminant, then an
-    /// eight-byte union — both arms are a `(pointer, length)`.
-    #[test]
-    fn the_write_return_area_is_twelve_bytes() {
-        assert_eq!(core::mem::size_of::<WriteResult>(), 12);
-        assert_eq!(core::mem::align_of::<WriteResult>(), 4);
-        assert_eq!(core::mem::offset_of!(WriteResult, discriminant), 0);
-        assert_eq!(core::mem::offset_of!(WriteResult, payload), 4);
-    }
-
-    /// The two arms overlap, and reading the wrong one must not be possible by
-    /// accident: on `err` the message starts where `ok`'s inner discriminant is.
-    /// The canonical ABI numbers a variant's cases in declaration order, and
-    /// `option` is `none | some`. Asserted against the literals rather than the
-    /// constants used to build the value, because the two sides of this boundary
-    /// agreeing with each other is not the same as either agreeing with the spec.
-    #[test]
-    fn the_option_discriminant_follows_declaration_order() {
-        assert_eq!(OPTION_NONE, 0);
-        assert_eq!(OPTION_SOME, 1);
+    fn the_ret_record_is_a_pointer_then_a_length() {
+        assert_eq!(core::mem::size_of::<Ret>(), 8);
+        assert_eq!(core::mem::align_of::<Ret>(), 4);
+        assert_eq!(core::mem::offset_of!(Ret, pointer), 0);
+        assert_eq!(core::mem::offset_of!(Ret, length), 4);
     }
 
     #[test]
-    fn the_two_arms_of_a_read_result_do_not_leak_into_each_other() {
-        let ok_some = ReadResult {
-            discriminant: 0,
-            arm: [OPTION_SOME, 0x1000, 5],
-        };
-        assert!(!ok_some.is_error());
-        assert_eq!(ok_some.error(), None);
-        let value = ok_some.value().expect("ok(some) has a value");
-        assert_eq!((value.pointer, value.length), (0x1000, 5));
+    fn the_statuses_are_the_specifications() {
+        assert_eq!((STATUS_OK, STATUS_ABSENT), (0, 1));
+        assert_eq!(
+            [
+                STATUS_NOT_FOUND,
+                STATUS_FORBIDDEN,
+                STATUS_CONFLICT,
+                STATUS_UNAVAILABLE,
+                STATUS_DEADLINE,
+                STATUS_CANCELLED,
+                STATUS_INVALID_PATH,
+                STATUS_RESOURCE_LIMIT,
+                STATUS_OTHER,
+                STATUS_INVALID_ARGUMENT,
+            ],
+            [-1, -2, -3, -4, -5, -6, -7, -8, -9, -10]
+        );
+    }
 
-        let ok_none = ReadResult {
-            discriminant: 0,
-            arm: [OPTION_NONE, 0, 0],
-        };
-        assert!(!ok_none.is_error());
-        assert!(ok_none.value().is_none());
-
-        // The message's (pointer, length) sits at [4..12], one word earlier than
-        // the bytes would — which is exactly the mistake the union shape exists
-        // to prevent.
-        let failed = ReadResult {
-            discriminant: 1,
-            arm: [0x2000, 11, 0],
-        };
-        assert!(failed.is_error());
-        assert!(failed.value().is_none(), "an error is not a value");
-        let message = failed.error().expect("err carries a message");
-        assert_eq!((message.pointer, message.length), (0x2000, 11));
+    #[test]
+    fn a_path_crosses_as_its_segments_joined() {
+        let mut joined = Vec::new();
+        join(&[b"iso", b"console", b"tx"], &mut joined);
+        assert_eq!(joined, b"iso/console/tx");
+        joined.clear();
+        join(&[b"iso"], &mut joined);
+        assert_eq!(joined, b"iso");
     }
 }

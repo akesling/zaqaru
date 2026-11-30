@@ -364,23 +364,40 @@ fn boot() -> Result<System<'static, HostStore>, i32> {
 /// The Block's static manifest, per the isotope spec: what the container's
 /// store serves, as JSON, before it runs.
 ///
-/// Answers the address of a NUL-terminated string in linear memory. The
-/// wasm-level shape of this export is provisional until featherweight's is
-/// known; the content is the spec's.
+/// The binding's `manifest`: fills the ret record at `ret` with the
+/// manifest's address and length, and answers status `0`. The bytes are
+/// the module's own and outlive the call, so nothing is allocated.
 ///
 /// # Safety
-/// Called by the host on an instance; reads nothing.
+/// Called by the host on an instance, with `ret` naming eight bytes of
+/// guest memory.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn manifest() -> i32 {
-    // The interface text with a terminator, built once and kept: one
-    // instance, one thread of execution.
-    static mut TEXT: Option<Vec<u8>> = None;
-    let text = unsafe { &mut *(&raw mut TEXT) }.get_or_insert_with(|| {
-        let mut bytes = kernel::system::server::INTERFACE.as_bytes().to_vec();
-        bytes.push(0);
-        bytes
-    });
-    text.as_ptr() as usize as i32
+pub unsafe extern "C" fn manifest(ret: i32) -> i32 {
+    let text = kernel::system::server::INTERFACE.as_bytes();
+    let record = crate::wire::Ret {
+        pointer: text.as_ptr() as usize as u32,
+        length: text.len() as u32,
+    };
+    // SAFETY: the host named the record; the binding says it is eight
+    // four-byte-aligned bytes of this module's memory.
+    unsafe { (ret as usize as *mut crate::wire::Ret).write(record) };
+    crate::wire::STATUS_OK
+}
+
+/// The binding's `run`: the Block's main, run to completion, answering the
+/// exit status.
+///
+/// A host that knows nothing of turns calls this once. It is
+/// [`zaqaru_run`] asked to run to the end, so the two are the same
+/// machine; the status also goes to `/iso/shutdown/complete`, which takes
+/// precedence wherever a host reads both.
+///
+/// # Safety
+/// As [`zaqaru_run`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn run() -> i32 {
+    let word = unsafe { zaqaru_run(-1) };
+    (word >> 8) & 0xff
 }
 
 /// The pages of the guest block written since the last call, for a host

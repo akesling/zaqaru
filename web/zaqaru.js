@@ -7,18 +7,25 @@
 // it, which is how a booted container is written to a file and started from
 // later (see `snapshot.js` and `preboot.mjs`).
 //
-// The wire shapes are the canonical ABI's, as `crates/guest/src/wire.rs`
-// states them and `crates/host/src/lib.rs` writes them: a `list<u8>` is a
-// `(pointer, length)` pair of u32s; `ll_read`'s return area is sixteen bytes
-// — a result discriminant, then either an option discriminant and the bytes'
-// pair, or the error message's pair; `ll_write`'s is twelve — a discriminant
-// and one pair. Bytes handed to the guest are placed by calling its own
-// `cabi_realloc`.
+// The wire shapes are Isotope's core-wasm binding (spec 11), as
+// `crates/guest/src/wire.rs` states them and `crates/host/src/lib.rs` writes
+// them: the imports are `structfs.read` and `structfs.write`; a path is its
+// segments joined with `/`, as UTF-8; each call answers a status — 0 ok, 1
+// absent, negative an error — and fills an eight-byte ret record with the
+// `(pointer, length)` of what it placed. Bytes handed to the guest are
+// placed by calling its own `block_alloc`; an empty answer places nothing.
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+const strict = new TextDecoder("utf-8", { fatal: true });
+
 export const KIND = { RUNNING: 0, IDLE: 1, FINISHED: 2, STOPPED: 3 };
+
+/// The binding's statuses that the host answers (spec 11, *Status codes*).
+/// The mounts answer errors as messages and nothing more, so every error
+/// crosses as "other".
+const STATUS = { OK: 0, ABSENT: 1, INVALID_PATH: -7, OTHER: -9 };
 
 export function text(bytes) {
   return decoder.decode(bytes);
@@ -672,7 +679,7 @@ export class Container {
     const module = moduleOrBytes instanceof WebAssembly.Module ? moduleOrBytes : await WebAssembly.compile(moduleOrBytes);
     if (!mounts.resolves(["iso", "log", "error"])) throw "nothing is mounted at /iso/log, so the kernel could not report an unimplemented syscall";
     const container = new Container(module, null, mounts);
-    container.instance = await WebAssembly.instantiate(module, { env: container.imports() });
+    container.instance = await WebAssembly.instantiate(module, { structfs: container.imports() });
     return container;
   }
 
@@ -690,77 +697,57 @@ export class Container {
     return new Uint8Array(this.memory.buffer, pointer, length).slice();
   }
 
-  readPath(pointer, count) {
-    const view = this.view();
-    const path = [];
-    for (let i = 0; i < count; i++) {
-      const segmentPointer = view.getUint32(pointer + i * 8, true);
-      const segmentLength = view.getUint32(pointer + i * 8 + 4, true);
-      path.push(this.readBytes(segmentPointer, segmentLength));
+  /// A path, as the guest joined it; null for one the binding cannot
+  /// carry, which the guest is told about with status -7.
+  readPath(pointer, length) {
+    let joined;
+    try {
+      joined = strict.decode(this.readBytes(pointer, length));
+    } catch {
+      return null;
     }
-    return path;
+    const segments = joined.split("/");
+    if (segments.some((segment) => segment === "")) return null;
+    return segments.map(bytes);
   }
 
-  /// Places bytes in guest memory through the guest's own allocator.
-  place(data, align = 1) {
-    const pointer = this.instance.exports.cabi_realloc(0, 0, align, data.length);
-    if (data.length) new Uint8Array(this.memory.buffer, pointer, data.length).set(data);
+  /// Places bytes in guest memory through the guest's own allocator, and
+  /// answers where; zero for nothing, without calling it.
+  place(data) {
+    if (!data.length) return 0;
+    const pointer = this.instance.exports.block_alloc(data.length);
+    new Uint8Array(this.memory.buffer, pointer, data.length).set(data);
     return pointer;
+  }
+
+  /// Fills a ret record and answers the status.
+  answer(ret, status, data) {
+    const placed = this.place(data);
+    const view = this.view();
+    view.setUint32(ret, placed, true);
+    view.setUint32(ret + 4, data.length, true);
+    return status;
   }
 
   imports() {
     return {
-      ll_read: (path, pathLength, result) => {
-        const answer = this.mounts.read(this.readPath(path, pathLength));
-        const view = this.view();
-        if (answer.error !== undefined) {
-          const message = bytes(answer.error);
-          const placed = this.place(message);
-          const v = this.view();
-          v.setUint32(result, 1, true);
-          v.setUint32(result + 4, placed, true);
-          v.setUint32(result + 8, message.length, true);
-          v.setUint32(result + 12, 0, true);
-        } else if (answer.ok === null) {
-          view.setUint32(result, 0, true);
-          view.setUint32(result + 4, 0, true);
-          view.setUint32(result + 8, 0, true);
-          view.setUint32(result + 12, 0, true);
-        } else {
-          const placed = this.place(answer.ok);
-          const v = this.view();
-          v.setUint32(result, 0, true);
-          v.setUint32(result + 4, 1, true); // option: some
-          v.setUint32(result + 8, placed, true);
-          v.setUint32(result + 12, answer.ok.length, true);
-        }
+      read: (path, pathLength, ret) => {
+        const segments = this.readPath(path, pathLength);
+        if (segments === null) return this.answer(ret, STATUS.INVALID_PATH, bytes("a path is UTF-8 with no empty segment"));
+        const answer = this.mounts.read(segments);
+        if (answer.error !== undefined) return this.answer(ret, STATUS.OTHER, bytes(answer.error));
+        if (answer.ok === null) return this.answer(ret, STATUS.ABSENT, new Uint8Array());
+        return this.answer(ret, STATUS.OK, answer.ok);
       },
-      ll_write: (path, pathLength, data, dataLength, result) => {
-        const answer = this.mounts.write(this.readPath(path, pathLength), this.readBytes(data, dataLength));
-        if (answer.error !== undefined) {
-          const message = bytes(answer.error);
-          const placed = this.place(message);
-          const v = this.view();
-          v.setUint32(result, 1, true);
-          v.setUint32(result + 4, placed, true);
-          v.setUint32(result + 8, message.length, true);
-        } else {
-          // The result path as a list of pairs, which the guest does not
-          // read; placed anyway so the area is a well-formed value.
-          const segments = answer.ok;
-          const records = new Uint8Array(segments.length * 8);
-          const recordsView = new DataView(records.buffer);
-          segments.forEach((segment, i) => {
-            const placed = this.place(segment);
-            recordsView.setUint32(i * 8, placed, true);
-            recordsView.setUint32(i * 8 + 4, segment.length, true);
-          });
-          const placed = this.place(records, 4);
-          const v = this.view();
-          v.setUint32(result, 0, true);
-          v.setUint32(result + 4, placed, true);
-          v.setUint32(result + 8, segments.length, true);
-        }
+      write: (path, pathLength, data, dataLength, ret) => {
+        const segments = this.readPath(path, pathLength);
+        if (segments === null) return this.answer(ret, STATUS.INVALID_PATH, bytes("a path is UTF-8 with no empty segment"));
+        const answer = this.mounts.write(segments, this.readBytes(data, dataLength));
+        if (answer.error !== undefined) return this.answer(ret, STATUS.OTHER, bytes(answer.error));
+        // The result path, which the guest does not read; answered anyway
+        // so the record is what the binding says it is.
+        const result = Array.isArray(answer.ok) ? answer.ok.map((segment) => (typeof segment === "string" ? segment : text(segment))).join("/") : "";
+        return this.answer(ret, STATUS.OK, bytes(result));
       },
     };
   }
@@ -856,11 +843,13 @@ export class Container {
 
   /// The Block's manifest, as the module declares it.
   manifest() {
-    const pointer = this.instance.exports.manifest();
-    const all = new Uint8Array(this.memory.buffer, pointer);
-    let end = 0;
-    while (all[end] !== 0) end++;
-    return text(all.subarray(0, end));
+    // The ret record goes in the transfer arena, which the next turn
+    // resets.
+    const ret = this.instance.exports.block_alloc(8);
+    const status = this.instance.exports.manifest(ret);
+    if (status !== STATUS.OK) throw `the module's manifest answered status ${status}`;
+    const view = this.view();
+    return text(this.readBytes(view.getUint32(ret, true), view.getUint32(ret + 4, true)));
   }
 
   /// The pages of the guest block written since the last call, as a bitmap
@@ -933,7 +922,7 @@ export class Container {
   /// the fresh instance's.
   static async build(module, snapshot, mounts) {
     const container = new Container(module, null, mounts);
-    container.instance = await WebAssembly.instantiate(module, { env: container.imports() });
+    container.instance = await WebAssembly.instantiate(module, { structfs: container.imports() });
     const fresh = new Uint8Array(container.memory.buffer);
     if (!basePages.has(module)) basePages.set(module, nonZeroPages(fresh));
     const have = container.memory.buffer.byteLength;

@@ -25,14 +25,17 @@ pub const STOP_EXPORT: &str = "zaqaru_stop_at";
 /// The container run until its board stands at an instant of the board's
 /// own, and held there.
 pub const BOARD_STOP_EXPORT: &str = "zaqaru_stop_at_board";
+/// The core-wasm binding's three exports (Isotope spec 11): the manifest,
+/// the Block's main, and the allocator the host places answers through.
 pub const MANIFEST_EXPORT: &str = "manifest";
+pub const BLOCK_RUN_EXPORT: &str = "run";
+pub const ALLOC_EXPORT: &str = "block_alloc";
 /// The pages of the guest block written since the host last asked, for a
 /// debugger's checkpoints.
 pub const WRITTEN_EXPORT: &str = "zaqaru_written";
 /// The module's one mutable global, exported so a snapshot can check it is
 /// at its base between turns.
 pub const STACK_POINTER_EXPORT: &str = "__stack_pointer";
-pub const REALLOC_EXPORT: &str = "cabi_realloc";
 
 /// The guest archive: everything in the module that is not the image.
 pub struct Guest {
@@ -144,7 +147,8 @@ pub fn link_with_exports(image: &image::Image, guest: &Guest, output: &Path, exp
         .arg(format!("--export={MANIFEST_EXPORT}"))
         .arg(format!("--export={WRITTEN_EXPORT}"))
         .arg(format!("--export={STACK_POINTER_EXPORT}"))
-        .arg(format!("--export={REALLOC_EXPORT}"))
+        .arg(format!("--export={BLOCK_RUN_EXPORT}"))
+        .arg(format!("--export={ALLOC_EXPORT}"))
         // Room below the module's own data for a program that states its
         // own addresses. A position-independent one is placed above it and
         // does not need this, but a static executable's segments are

@@ -61,7 +61,7 @@ export async function benchmark(artifacts, { warmups = 5, samples = 7, log = () 
     const module = await WebAssembly.compile(bytes);
     const compileMs = performance.now() - begin;
     check(JSON.stringify(WebAssembly.Module.imports(module).map(i => `${i.module}.${i.name}`).sort()) ===
-      JSON.stringify(['env.ll_read', 'env.ll_write']), 'executor imports exceeded the store ABI');
+      JSON.stringify(['structfs.read', 'structfs.write']), 'executor imports exceeded the store ABI');
     variants.push({ name, module, manifest, compileMs, runs: [] });
   }
   for (const variant of variants.slice(1)) {

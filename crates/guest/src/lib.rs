@@ -4,7 +4,7 @@
 //! archive carries the kernel, the interpreter and the FPU, and adds the two
 //! things only the module itself can define: the export the host calls to
 //! run the container ([`boot`]), and the store the kernel reaches the host
-//! through — two imports, lowered onto the canonical ABI ([`abi`]).
+//! through — two imports, in Isotope's core-wasm binding ([`abi`]).
 //!
 //! Only the wire shapes ([`wire`]) exist natively, so that the contract with
 //! the host is checked by ordinary unit tests; the rest is a wasm32 target

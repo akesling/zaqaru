@@ -23,7 +23,7 @@ pub fn executable(bytes: &[u8]) -> Result<Vec<u8>> {
                     removed.push((index, ty));
                 } else {
                     ensure!(
-                        import.module == "env" && matches!(import.name, "ll_read" | "ll_write"),
+                        import.module == "structfs" && matches!(import.name, "read" | "write"),
                         "unexpected import {}.{}",
                         import.module,
                         import.name
@@ -40,7 +40,7 @@ pub fn executable(bytes: &[u8]) -> Result<Vec<u8>> {
     );
     names.sort();
     ensure!(
-        names == ["ll_read", "ll_write"],
+        names == ["read", "write"],
         "missing or duplicate store import"
     );
     let mut rewrite = Strip { kept, removed };

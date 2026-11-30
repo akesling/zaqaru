@@ -1,0 +1,128 @@
+# Featherweight migration log
+
+A running record of moving zaqaru onto featherweight 0.5.0 and the Isotope
+spec as published, on the `featherweight-migration` branch. The plan is the
+five steps at the end of
+[`2026-11-30-featherweight-asks.md`](2026-11-30-featherweight-asks.md):
+
+1. The spec 11 core-wasm binding, in the guest and both hosts.
+2. The spec 04/09 path names.
+3. Payloads in a format that can carry bytes.
+4. The network as `services/network` (spec 15).
+5. A `WasmBlockDriver`, so `fw` can host a container.
+
+Each stage records what changed, what it cost, and every comment worth
+sending upstream or keeping for ourselves. Comments are tagged:
+
+- **[featherweight]** friction with the spec, the runtime or the crates;
+  candidates for the asks doc.
+- **[zaqaru]** something the migration showed us about our own code.
+- **[env]** tooling and environment.
+
+## Setup
+
+**[env] The native test suite only runs on x86-64 Linux, and nothing says
+so.** On an arm64 Mac, `cargo test` fails at `zaqaru-kernel`'s build script.
+The vDSO (`crates/kernel/vdso/vdso.c`) is x86-64 C and the build calls `cc`.
+Getting past that with clang targeting `x86_64-unknown-linux-gnu` and
+`rust-lld` takes two flags GNU ld doesn't need:
+
+- `--undefined-version`, because lld rejects a version script naming
+  symbols that aren't defined (`clock_gettime` and the other unprefixed
+  aliases in `vdso.lds`).
+- `-fno-jump-tables`, because clang puts a switch's table in
+  `.data.rel.ro`, which `vdso.lds` discards.
+
+Even then, `zaqaru-cpu` uses `MAP_FIXED_NOREPLACE` (Linux only), and the
+container tests compile their fixtures with the host's `cc` and expect
+x86-64 ELF. In an arm64 Linux container they fail with "it is not x86-64".
+
+What works is an amd64 Linux container (`rust:1.96-trixie` under
+emulation, plus `clang`, `lld`, `wasm32-unknown-unknown` and a `wasm-ld`
+symlink), the same shape as `tools/microbench/Dockerfile`. A full run of
+the four affected crates takes about 2m40s under emulation. Worth a line
+in the README, or a `just test-native` that runs in that container.
+
+**Baseline** (`cargo test -p zaqaru-host -p zaqaru-guest -p zaqaru-kernel
+-p zaqaru-bake`, at `487595d`): everything passes except two tests in
+`crates/kernel/tests/interpreted.rs`:
+
+- `an_ending_process_lets_go_of_its_descriptors`
+- `epoll_interest_follows_the_description_not_the_descriptor`
+
+Both fail before running anything. Their C fixtures call `close_range` and
+`open` without the headers that declare them, and GCC 14 (Debian trixie)
+makes implicit declarations an error. This is a pre-existing problem,
+unrelated to the migration. The rest of this log treats these two as
+known failures.
+
+**[env] The JS smoke test (`web/test.mjs`) needs more memory than an 8 GB
+Docker VM has.** Under emulation it is OOM-killed after "applying diffs
+reproduces the image", on `main` and on the branch alike. Natively on the
+Mac (Node 26) it passes all 81 checks. So the fixture is built in the
+container (`web/fixture.sh`, with the target dir redirected) and the test
+is run on the host.
+
+## Stage 1: the core-wasm binding
+
+**What changed.** The guest imports `structfs.read` and `structfs.write`
+instead of `env.ll_read` and `env.ll_write`. A path crosses as one UTF-8
+string with `/` between segments, instead of a list of `(pointer, length)`
+pairs. Every call answers a status plus an eight-byte ret record, instead
+of a 16- or 12-byte `result<…>` area. The host places answers through
+`block_alloc(len)` instead of `cabi_realloc(0, 0, align, len)`. The
+module exports spec 11's `manifest(ret) -> status` and `run() -> i32`
+beside its own `zaqaru_*` exports. Both hosts (`crates/host/src/lib.rs`,
+`web/zaqaru.js`) and `tools/evolution`'s import check moved with it.
+
+The diff is small: `guest/src/wire.rs` went from 193 lines to 105, and the
+host's import code got shorter. One shape for every answer is simpler than
+the canonical ABI's tagged unions.
+
+**Tests.** Host, guest and the 10 container tests (record/replay, restore,
+step, stop, a published port) pass. `tools/evolution`'s 5 pass. The JS
+smoke test passes 81/81, and the page's 90 unit tests pass.
+
+**[featherweight] `run()` is a poor fit for a Block that already has a
+turn loop.** It's three lines: `zaqaru_run(-1)` and unpack the status. But
+it means every host that wants more than run-to-completion still has to
+know the private `zaqaru_*` exports. This is ask 1 in the asks doc,
+confirmed.
+
+**[featherweight] Spec 11 says nothing about alignment for `block_alloc`.**
+Nothing that crosses today needs more than byte alignment, so this is
+harmless, but the binding should say so. We align to 8.
+
+**[featherweight] The ret record for `manifest` is the guest's to fill,
+but the binding's prose says "the host fills it by calling `block_alloc`".**
+For `manifest` the bytes are static, and the guest just points the record
+at them. We read that as allowed ("`manifest` fills the ret record"), but
+the spec has the host fill the record in one place and the guest in
+another. A JS host calling `manifest` also needs somewhere to put the
+eight-byte record. Ours asks `block_alloc(8)` for it, which works only
+because our arena is reset each turn. The binding should say where a host
+gets the record from.
+
+**[featherweight] Typed errors stop at our host.** The binding carries the
+error taxonomy (`-1` not found, `-2` not wired, …), but our mount table
+answers errors as plain strings, and the tape records them that way. So
+every error crosses as `-9` (other) for now, and the kernel still picks
+errnos from the syscall row. Carrying kinds through means a typed error
+in `MountTable`, in the tape format, and in the JS mounts. That belongs
+with stage 3, when the payloads change anyway. Note that featherweight's
+own transcripts keep error kinds (`protocol::ErrorKind`).
+
+**[featherweight] Path validation is the host's job, and we do only part
+of it.** Spec 11 says the host validates the path grammar (UAX#31
+identifiers or numerics) and answers `-7` for a malformed path. We check
+for UTF-8 and empty segments only, which is what a prefix-routed mount
+table needs. The full grammar lives in `structfs-path-validation`. Taking
+that as a dependency for one check in a host that is "two imports and a
+mount table" is a judgment call, so we've deferred it. Every path the
+kernel sends is an ASCII constant, a number, or (for the server protocol)
+a value that never crosses this boundary.
+
+**[zaqaru] A guest path outside `/iso`.** `guest/src/boot.rs` writes
+`zaqaru/progress` during a run toward an instant, and `web/zaqaru.js`
+intercepts it before the mount table. Under featherweight that path is
+unwired and would be refused. Stage 2 has to move it under a grant.

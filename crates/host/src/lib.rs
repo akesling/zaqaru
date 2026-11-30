@@ -1,5 +1,5 @@
-//! The host: a wasmtime embedder that supplies the two `ll-store` imports
-//! and nothing else.
+//! The host: a wasmtime embedder that supplies the two store imports and
+//! nothing else.
 //!
 //! "Nothing else" is the design, not a stage of it. Every syscall a container
 //! makes is handled inside the module by the kernel; what varies is the backend
@@ -16,14 +16,24 @@ use wasmtime::error::Context;
 use wasmtime::{Result, bail};
 
 /// The module and field names the linked module imports the store under —
-/// the core-wasm lowering of featherweight's WIT.
-const HOST_MODULE: &str = "env";
-const READ_IMPORT: &str = "ll_read";
-const WRITE_IMPORT: &str = "ll_write";
+/// Isotope's core-wasm binding (spec 11), which featherweight's runtime
+/// speaks too.
+const HOST_MODULE: &str = "structfs";
+const READ_IMPORT: &str = "read";
+const WRITE_IMPORT: &str = "write";
 
 /// The export the host reaches back through to place returned bytes in guest
-/// memory, exactly as the component canonical ABI does.
-const REALLOC_EXPORT: &str = "cabi_realloc";
+/// memory: the binding's `block_alloc`.
+const ALLOC_EXPORT: &str = "block_alloc";
+
+/// The binding's statuses (spec 11, *Status codes*). The host's stores
+/// answer errors as messages and nothing more, so every error crosses as
+/// "other": the guest reads the message, and the errno it reports is the
+/// syscall row's, as it always was.
+const STATUS_OK: i32 = 0;
+const STATUS_ABSENT: i32 = 1;
+const STATUS_INVALID_PATH: i32 = -7;
+const STATUS_OTHER: i32 = -9;
 /// Rust's shadow stack pointer, the module's one mutable global.
 const STACK_POINTER_EXPORT: &str = "__stack_pointer";
 const MEMORY_EXPORT: &str = "memory";
@@ -68,9 +78,6 @@ impl Turn {
         }
     }
 }
-
-/// The canonical ABI's alignment for a `list`'s `(pointer, length)` pair.
-const LIST_ALIGNMENT: u32 = 4;
 
 pub struct Container {
     store: wasmtime::Store<MountTable>,
@@ -323,46 +330,17 @@ fn define_store_imports(linker: &mut wasmtime::Linker<MountTable>) -> Result<()>
     linker.func_wrap(
         HOST_MODULE,
         READ_IMPORT,
-        |mut caller: wasmtime::Caller<'_, MountTable>,
-         path: u32,
-         path_length: u32,
-         result: u32|
-         -> Result<()> {
+        |mut caller: wasmtime::Caller<'_, MountTable>, path: u32, path_length: u32, ret: u32| -> Result<i32> {
             let memory = memory_of(&mut caller)?;
-            let segments = read_path(&caller, &memory, path, path_length)?;
-            let answer = caller.data_mut().read(&segments);
-
-            // The return area's layout is the canonical ABI's, written here
-            // and read by `kernel::abi::ReadResult`.
-            match answer {
-                Ok(Some(bytes)) => {
-                    let placed = place(&mut caller, &memory, &bytes)?;
-                    write_u32(&mut caller, &memory, result, 0, 0)?;
-                    // `some` is case 1. The canonical ABI numbers a variant's
-                    // cases in declaration order and `option` is
-                    // `none | some`, so writing 0 here would be our own
-                    // convention wearing the ABI's name — invisible while
-                    // both sides agree, and an inversion of every read the
-                    // day this is wrapped as a real component.
-                    write_u32(&mut caller, &memory, result, 4, 1)?;
-                    write_u32(&mut caller, &memory, result, 8, placed)?;
-                    write_u32(&mut caller, &memory, result, 12, bytes.len() as u32)?;
-                }
-                Ok(None) => {
-                    write_u32(&mut caller, &memory, result, 0, 0)?;
-                    write_u32(&mut caller, &memory, result, 4, 0)?;
-                    write_u32(&mut caller, &memory, result, 8, 0)?;
-                    write_u32(&mut caller, &memory, result, 12, 0)?;
-                }
-                Err(message) => {
-                    let placed = place(&mut caller, &memory, message.as_bytes())?;
-                    write_u32(&mut caller, &memory, result, 0, 1)?;
-                    write_u32(&mut caller, &memory, result, 4, placed)?;
-                    write_u32(&mut caller, &memory, result, 8, message.len() as u32)?;
-                    write_u32(&mut caller, &memory, result, 12, 0)?;
-                }
+            let segments = match read_path(&caller, &memory, path, path_length)? {
+                Ok(segments) => segments,
+                Err(message) => return answer(&mut caller, &memory, ret, STATUS_INVALID_PATH, message.as_bytes()),
+            };
+            match caller.data_mut().read(&segments) {
+                Ok(Some(bytes)) => answer(&mut caller, &memory, ret, STATUS_OK, &bytes),
+                Ok(None) => answer(&mut caller, &memory, ret, STATUS_ABSENT, &[]),
+                Err(message) => answer(&mut caller, &memory, ret, STATUS_OTHER, message.as_bytes()),
             }
-            Ok(())
         },
     )?;
 
@@ -374,31 +352,52 @@ fn define_store_imports(linker: &mut wasmtime::Linker<MountTable>) -> Result<()>
          path_length: u32,
          data: u32,
          data_length: u32,
-         result: u32|
-         -> Result<()> {
+         ret: u32|
+         -> Result<i32> {
             let memory = memory_of(&mut caller)?;
-            let segments = read_path(&caller, &memory, path, path_length)?;
+            let segments = match read_path(&caller, &memory, path, path_length)? {
+                Ok(segments) => segments,
+                Err(message) => return answer(&mut caller, &memory, ret, STATUS_INVALID_PATH, message.as_bytes()),
+            };
             let payload = read_bytes(&caller, &memory, data, data_length)?;
-            let answer = caller.data_mut().write(&segments, &payload);
-
-            match answer {
+            match caller.data_mut().write(&segments, &payload) {
                 Ok(result_path) => {
-                    let placed = place_path(&mut caller, &memory, &result_path)?;
-                    write_u32(&mut caller, &memory, result, 0, 0)?;
-                    write_u32(&mut caller, &memory, result, 4, placed)?;
-                    write_u32(&mut caller, &memory, result, 8, result_path.len() as u32)?;
+                    let joined = join(&result_path);
+                    answer(&mut caller, &memory, ret, STATUS_OK, &joined)
                 }
-                Err(message) => {
-                    let placed = place(&mut caller, &memory, message.as_bytes())?;
-                    write_u32(&mut caller, &memory, result, 0, 1)?;
-                    write_u32(&mut caller, &memory, result, 4, placed)?;
-                    write_u32(&mut caller, &memory, result, 8, message.len() as u32)?;
-                }
+                Err(message) => answer(&mut caller, &memory, ret, STATUS_OTHER, message.as_bytes()),
             }
-            Ok(())
         },
     )?;
     Ok(())
+}
+
+/// Fills the ret record with `bytes`, placed through `block_alloc`, and
+/// answers the status. An empty payload has no buffer: the record is
+/// zeroed and the guest's allocator is not called, as the binding says.
+fn answer(
+    caller: &mut wasmtime::Caller<'_, MountTable>,
+    memory: &wasmtime::Memory,
+    ret: u32,
+    status: i32,
+    bytes: &[u8],
+) -> Result<i32> {
+    let placed = place(caller, memory, bytes)?;
+    write_u32(caller, memory, ret, 0, placed)?;
+    write_u32(caller, memory, ret, 4, bytes.len() as u32)?;
+    Ok(status)
+}
+
+/// A result path as the binding answers it: its segments joined with `/`.
+fn join(path: &[Vec<u8>]) -> Vec<u8> {
+    let mut joined = Vec::new();
+    for (index, segment) in path.iter().enumerate() {
+        if index > 0 {
+            joined.push(b'/');
+        }
+        joined.extend_from_slice(segment);
+    }
+    joined
 }
 
 fn memory_of(caller: &mut wasmtime::Caller<'_, MountTable>) -> Result<wasmtime::Memory> {
@@ -408,29 +407,28 @@ fn memory_of(caller: &mut wasmtime::Caller<'_, MountTable>) -> Result<wasmtime::
     }
 }
 
-/// A `list<list<u8>>`, read out of guest memory: a count of eight-byte
-/// `(pointer, length)` records.
+/// A path, read out of guest memory: UTF-8 segments joined with `/`.
+///
+/// The outer error is the guest naming memory it does not have, which
+/// traps; the inner one is a path the binding cannot carry, which the
+/// guest is told about with status `-7`. The host validates only what the
+/// split needs — UTF-8, and no empty segment — because a mount resolves
+/// by prefix and a doubled or trailing `/` would quietly name a different
+/// path than the guest meant.
 fn read_path(
     caller: &wasmtime::Caller<'_, MountTable>,
     memory: &wasmtime::Memory,
     pointer: u32,
-    count: u32,
-) -> Result<Vec<Vec<u8>>> {
-    // Not `saturating_mul`: saturating here would read one record short of
-    // what was asked for and `chunks_exact` would quietly drop the last
-    // segment, resolving the call against a different mount than the guest
-    // named. An impossible count is an error, not a shorter path.
-    let Some(bytes) = count.checked_mul(8) else {
-        bail!("a path of {count} segments does not fit the address space");
+    length: u32,
+) -> Result<std::result::Result<Vec<Vec<u8>>, String>> {
+    let bytes = read_bytes(caller, memory, pointer, length)?;
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Ok(Err(String::from("a path is UTF-8")));
     };
-    let records = read_bytes(caller, memory, pointer, bytes)?;
-    let mut segments = Vec::with_capacity(count as usize);
-    for record in records.chunks_exact(8) {
-        let segment_pointer = u32::from_le_bytes(record[0..4].try_into().expect("four bytes"));
-        let segment_length = u32::from_le_bytes(record[4..8].try_into().expect("four bytes"));
-        segments.push(read_bytes(caller, memory, segment_pointer, segment_length)?);
+    if text.split('/').any(str::is_empty) {
+        return Ok(Err(format!("`{text}` has an empty segment")));
     }
-    Ok(segments)
+    Ok(Ok(text.split('/').map(|segment| segment.as_bytes().to_vec()).collect()))
 }
 
 fn read_bytes(
@@ -486,45 +484,29 @@ fn write_u32(
 
 /// Puts bytes in guest memory through the guest's own allocator, which is
 /// the only way anything travels host-to-guest — so nothing is ever freed
-/// across the boundary.
+/// across the boundary. Answers zero for nothing, without calling it.
 fn place(
     caller: &mut wasmtime::Caller<'_, MountTable>,
     memory: &wasmtime::Memory,
     bytes: &[u8],
 ) -> Result<u32> {
     if bytes.is_empty() {
-        return Ok(LIST_ALIGNMENT);
+        return Ok(0);
     }
-    let realloc = match caller.get_export(REALLOC_EXPORT) {
+    let alloc = match caller.get_export(ALLOC_EXPORT) {
         Some(wasmtime::Extern::Func(function)) => function
-            .typed::<(u32, u32, u32, u32), u32>(&caller)
-            .context("`cabi_realloc` has the wrong type")?,
+            .typed::<i32, i32>(&caller)
+            .context("`block_alloc` has the wrong type")?,
         _ => bail!(
-            "the container module does not export `{REALLOC_EXPORT}`, so the \
+            "the container module does not export `{ALLOC_EXPORT}`, so the \
              host has no way to return bytes to it"
         ),
     };
-    let address = realloc
-        .call(&mut *caller, (0, 0, LIST_ALIGNMENT, bytes.len() as u32))
-        .context("the guest's `cabi_realloc` failed")?;
+    let address = alloc
+        .call(&mut *caller, bytes.len() as i32)
+        .context("the guest's `block_alloc` failed")? as u32;
     memory
         .write(caller, address as usize, bytes)
         .context("writing returned bytes into guest memory")?;
     Ok(address)
-}
-
-/// The same, for a result path: an element array of `(pointer, length)`
-/// records, each pointing at bytes placed the same way.
-fn place_path(
-    caller: &mut wasmtime::Caller<'_, MountTable>,
-    memory: &wasmtime::Memory,
-    path: &[Vec<u8>],
-) -> Result<u32> {
-    let mut records = Vec::with_capacity(path.len() * 8);
-    for segment in path {
-        let placed = place(caller, memory, segment)?;
-        records.extend_from_slice(&placed.to_le_bytes());
-        records.extend_from_slice(&(segment.len() as u32).to_le_bytes());
-    }
-    place(caller, memory, &records)
 }
