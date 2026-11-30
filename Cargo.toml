@@ -5,6 +5,7 @@ members = [
     "crates/brotli",
     "crates/cli",
     "crates/cpu",
+    "crates/featherweight",
     "crates/guest",
     "crates/host",
     "crates/image",

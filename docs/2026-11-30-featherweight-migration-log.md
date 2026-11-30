@@ -444,3 +444,83 @@ snapshots (`web/preboot.mjs`) and tapes hold the old paths, and a replay
 diverges at the first renamed read, loudly, as designed. Nothing like
 that is committed; the demos rebuild them. But anyone with a locally
 built demo has to rebuild it.
+
+## Stage 5: a `WasmBlockDriver`
+
+**What changed in the plan.** Stage 5 was meant to make a container
+runnable by `fw` at all. Stages 1–4 already did that: the core loader
+runs a container through spec 11's `run()`. So this stage became the
+other half of the original question, featherweight *from crates.io* as a
+dependency. A new crate, `crates/featherweight` (`zaqaru-featherweight`),
+depends on `featherweight-runtime = "0.5.0"`, `structfs-core-store` and
+`structfs-serde-store` from crates.io and nothing from the local checkout.
+
+It's a `WasmBlockDriver` that runs a container the way zaqaru's own hosts
+do, through `zaqaru_run` and 20M instructions at a time, rather than one
+`run()` call. Between turns:
+
+- a cancelled run stops cleanly, rather than at an epoch trap mid-syscall;
+- the run's cost goes into the runtime's `ExecutionMeter` in its own
+  unit (`retired`, `"x86 instructions"`, and `turns`), read from the
+  statistics line the container writes;
+- and memory is capped at 4 GiB rather than the core binding's 64 MiB, so
+  no `--memory-limit` is needed.
+
+**Tests.** `crates/featherweight/tests/block.rs` bakes a static C program
+that forks, pipes, opens a missing file and exits 7, registers it with
+`RuntimeConfig::register_artifact`, and runs it as the public Block of an
+assembly through `Runtime::instantiate_async`. Checked:
+
+- stdout through a `ScriptedStdio`;
+- the exit code 7;
+- the `Stopped` state;
+- the `retired` and `turns` counters;
+- a peak linear memory above 64 MiB.
+
+It passes in 2.2 s.
+
+**[featherweight] The adapter story holds up.** A driver is about 350
+lines. `adapter::configure_engine`, `start_ticker`, `store_limits` and
+`arm_store` did what the README says. `featherweight_runtime::blocking` is
+one line, and `register_artifact` plus an `"artifact": "zaqaru:program"`
+in the assembly is all the wiring there is. The re-exported Wasmtime
+meant one engine release in the tree: `cargo tree` shows a single
+`wasmtime v48.0.1` shared by `featherweight-runtime` and `zaqaru-host`.
+
+**[featherweight] The core binding's imports aren't public, so every
+driver rewrites them.** The `structfs.read`/`write` bodies (path parsing,
+status mapping, `block_alloc` delivery, transfer limits) live in
+`core_wasm/imports.rs` as `pub(super)`. A driver that wants the core
+binding's ABI with its own run loop has to rewrite them. We did, in about
+100 lines, and we will drift from upstream's checks (the 64 MiB transfer
+cap, the import-time `check_host`, `sample_caller`). A public
+`core_wasm::add_to_linker(&mut Linker<T>, |&mut T| -> (&mut Namespace,
+&Codec, &Format))` would let a driver take the binding and change only
+the loop. That's a small, high-leverage ask.
+
+**[featherweight] `Namespace::write` takes a raw record and then refuses
+it.** Passing `Record::raw(bytes, application/cbor)` to the namespace
+fails with `UnsupportedFormat(Format("application/cbor"))` on every
+write: the console, the log, the shutdown. But CBOR *is* supported:
+`MultiCodec::standard()` has it. The stores beneath the namespace take
+values, and the core binding decodes before it writes ("Stores receive
+Values; the boundary carries bytes", `core_wasm/imports.rs`). The fix in
+the driver is one `codec.decode`. But the error names the wrong problem,
+and since `Record::Raw` exists so bytes can be forwarded without parsing,
+a namespace that can't forward them should decode them or say why not.
+
+**[featherweight] Ask 7 (lean host) is weaker than we thought.**
+`zaqaru-featherweight` pulls 135 crates, and `zaqaru-host` pulls 147.
+`featherweight-runtime` builds Wasmtime without default features, while
+our host takes Wasmtime's defaults. What featherweight adds is tokio,
+chrono, rand, tracing, crossterm, serde_norway and the structfs crates.
+That's real but not heavy, and most of the weight was always Wasmtime.
+The ask stands for the *JS* host (unpublished), and as a synchronous API
+for an embedder that has no executor. The dependency weight alone is not
+a reason to keep `crates/host`.
+
+**[zaqaru] What the driver can't do yet.** It runs turns, but the runtime
+offers no way to ask it for a checkpoint, a restore or an inspection
+between them (asks 1–3). zaqaru's debugger still needs `crates/host` and
+`web/zaqaru.js`. The driver is where those would go once the runtime has
+an interface to reach them through.

@@ -1,0 +1,25 @@
+[package]
+name = "zaqaru-featherweight"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "A zaqaru container as a featherweight Block, driven a turn at a time"
+
+[lib]
+name = "zaqaru_featherweight"
+
+[dependencies]
+# The published runtime, and the Wasmtime it re-exports: an adapter builds on
+# the runtime's own engine release rather than linking a second one.
+featherweight-runtime = "0.5.0"
+# The Block's namespace speaks Records; these are the types and the codecs
+# that turn one into the bytes the manifest's serialization declares.
+structfs-core-store = "0.5.0"
+structfs-serde-store = "0.5.0"
+
+[dev-dependencies]
+# Building a container to run: a C program compiled on the host, baked into
+# an image and linked with the guest archive, as the bake's own tests do.
+bake = { package = "zaqaru-bake", path = "../bake" }
+image = { package = "zaqaru-image", path = "../image" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
