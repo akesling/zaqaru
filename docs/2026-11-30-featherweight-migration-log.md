@@ -524,3 +524,84 @@ offers no way to ask it for a checkpoint, a restore or an inspection
 between them (asks 1–3). zaqaru's debugger still needs `crates/host` and
 `web/zaqaru.js`. The driver is where those would go once the runtime has
 an interface to reach them through.
+
+## A real workload: the Django demo under `fw`
+
+The `hello-django` image (nginx in front of gunicorn and Django, the
+repo's own demo), baked from `docker save` into a 76 MB module and run as
+one Block granted `$net`, with nothing changed for featherweight:
+
+```
+$ fw --memory-limit 2G -p 18081:80 run dj.json
+$ curl -D - http://127.0.0.1:18081/
+HTTP/1.1 200 OK
+Server: nginx/1.26.3
+...
+<h1>Hello, world!</h1>
+```
+
+The first 200 arrived 30 s after start, under x86 emulation in Docker on
+an arm64 Mac. Eight concurrent requests then all returned 200. nginx's
+access log and gunicorn's log came through `fw`'s console. Every
+connection was keepalive through nginx, accepted from the lens and
+closed by the client, so the stage 4 edge handles a real proxy's traffic,
+not just one ping.
+
+**[featherweight] SIGTERM ends `fw` without asking the Block to stop.**
+`fw`'s signal thread (`exit_on_signals` in `featherweight/src/main.rs`)
+flushes the console, restores the terminal and dies of the signal. It
+never requests an assembly shutdown, so `iso/shutdown/requested` never
+reads true and the container's init never gets its SIGTERM. gunicorn and
+nginx are cut off mid-flight, with no "Handling signal: term" and no
+graceful exit. `zaqaru run` turns Ctrl-C into the container's own SIGTERM,
+which is what `docker stop` does and what an init script is written for.
+`fw` has the machinery (`assembly.shutdown(timeout)` requests a graceful
+exit and then escalates). The ask is that the first SIGTERM/SIGINT use
+it, and only a second one, or the deadline, kill.
+
+**[env] A harness bug worth not repeating.** The script's bare `wait`
+(after eight backgrounded curls) also waited on the backgrounded `fw`, so
+the run sat for minutes until SIGTERM was sent by hand. It was not a hang
+in either project.
+
+## Where this leaves things
+
+All five stages are on `featherweight-migration`, one commit each. The
+Rust suite, the JS smoke test, the page's unit tests and the virtual
+network test pass, apart from the two GCC 14 fixture failures that predate
+the branch.
+
+A zaqaru container now:
+
+- speaks spec 11's core-wasm binding;
+- uses spec 04/09 paths, and grants for everything outside `iso/`;
+- declares and speaks CBOR;
+- reaches the network through spec 15;
+- runs, unmodified, under the published `fw` 0.5.0: a C program, a TCP
+  server on a published port, and the Django demo;
+- and runs as a Block inside an embedder through `featherweight-runtime`
+  from crates.io, a turn at a time, via `zaqaru-featherweight`.
+
+What hasn't moved, and why:
+
+- **`crates/host` and `web/zaqaru.js` stay.** They hold the debugger's
+  step, stop, snapshot, restore and inspect, which featherweight has no
+  interface for (asks 1–3).
+- **zaqaru's tape stays.** featherweight's transcripts don't carry a
+  block-supplied clock or an engine key (ask 6), and the debugger seeks by
+  retired instructions.
+- **Interactive stdin** answers end-of-input when `rx` says "nothing
+  yet". The kernel can't wait on the console.
+
+Default settings that still trip up `fw`:
+
+- the 64 MiB memory cap (a container needs `--memory-limit`);
+- `stdio: null` on an unspecified block;
+- SIGTERM killing rather than stopping.
+
+Two featherweight behaviours made zaqaru spin:
+
+- unknown paths answered absent rather than refused;
+- no deadline on readiness waits.
+
+The asks doc has been updated with what this log found.

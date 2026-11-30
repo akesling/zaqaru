@@ -2,7 +2,8 @@
 
 To: the featherweight / Isotope maintainers
 From: zaqaru
-Against: featherweight 0.5.0 (structfs `358ee13`), zaqaru `487595d`
+Against: featherweight 0.5.0 (structfs `358ee13`, and the crates on
+crates.io), zaqaru's `featherweight-migration` branch
 
 ## Who we are
 
@@ -22,26 +23,33 @@ machine without disturbing it.
 
 ## Where we are today
 
-zaqaru follows the Isotope design, but no published featherweight crate can
-run it. Concretely:
+We've done our side of the move. The details, and every comment below,
+come from
+[`2026-11-30-featherweight-migration-log.md`](2026-11-30-featherweight-migration-log.md).
 
-- **Binding.** Our imports are `env.ll_read` / `env.ll_write`, using the
-  canonical-ABI lowering of `component/wit/world.wit`, with a `cabi_realloc`
-  export. That matches neither spec 11's core binding (`structfs.read/write`,
-  status codes, `block_alloc`) nor a real component. We plan to move to
-  spec 11. That part is mechanical and needs nothing from you.
-- **Paths.** We use `iso/net`, `iso/config` and nonstandard log levels, which
-  spec 13 rules out. We plan to move to `services/network` (spec 15), a
-  `config` grant, and the spec 04/09 console and time paths.
-- **Host.** We run our own wasmtime host
-  (`crates/host/src/lib.rs`), our own browser host (`web/zaqaru.js`), and our
-  own record/replay (`Tape`, `crates/host/src/store.rs:468`). This is the
-  part we can't move. The reason is below.
+- **Binding.** The container speaks spec 11's core binding:
+  `structfs.read/write`, status codes, `block_alloc`, `manifest(ret)` and
+  `run()`.
+- **Paths.** It uses spec 04/09's names (`iso/console/{rx,tx,err}`,
+  `iso/time/now_unix_ns`, …), with everything else as a grant: `config`,
+  `services/telemetry`, `services/usb`, and the network as spec 15's
+  `structfs.network` at `services/network`.
+- **Payloads.** It declares and speaks `application/cbor`.
+- **It runs under the published `fw` 0.5.0, unmodified:**
+  - a C program that forks and pipes;
+  - a TCP server on a port published with `-p` and granted `$net`;
+  - the Django demo (nginx, gunicorn and Django), answering concurrent
+    requests.
+- **As a dependency.** `zaqaru-featherweight` is a `WasmBlockDriver` on
+  `featherweight-runtime` from crates.io. It runs a container a turn at a
+  time and reports its cost in x86 instructions to the run's meter.
 
-Once we've done our side, we would like to delete those hosts and run
-containers as ordinary Blocks under `fw`, in assemblies, with the debugger
-working exactly as it does now. The items below are what stands in the way,
-most important first.
+What we still can't move is our own hosts (`crates/host`, `web/zaqaru.js`)
+and our tape (`crates/host/src/store.rs`), because the debugger needs
+things featherweight has no interface for. Those are asks 1–3 and 6
+below. Ask 4 now has a concrete failure behind it. A second list,
+*Found while migrating*, has smaller asks we didn't know about until we
+ran into them.
 
 Most of them are already *described* in spec 12. What's missing is an
 interface for them. Items 1–3 are one design: turns are the quiescent
@@ -125,8 +133,12 @@ Request nor the Response goes on the transcript.
 ### 4. Memory limits declared per artifact
 
 **Today.** `DEFAULT_MEMORY_LIMIT` (`featherweight/runtime/src/adapter.rs:76`)
-caps each linear memory at 64 MiB. zaqaru's transfer arena alone is 16 MiB,
-and it runs CPython.
+caps each linear memory at 64 MiB. A container's *initial* memory is
+already about 81 MiB (a 16 MiB transfer arena, the image, the guest's
+data), so under `fw`'s defaults every container fails at instantiation:
+"forcing trap when growing memory to 84738048 bytes". `--memory-limit`
+works around it, but only for the whole run and only on the command
+line.
 
 **Ask.** The manifest declares the memory a block needs, and that is
 admitted against the instance's budget. Then an assembly can run a container
@@ -152,6 +164,10 @@ FlexBuffers or tagged Value JSON.
   `featherweight-guest` pulls in `serde_json`, and in our case every byte of
   module is something a browser downloads.
 
+*Since migrating:* we declared CBOR and put a four-rule table at our
+boundary that says which paths carry bytes. It's small and contained, so
+this is now a nicety, not a blocker.
+
 ### 6. Richer transcript entries
 
 zaqaru's tape records two things `TranscriptEntry` doesn't:
@@ -174,7 +190,11 @@ the network handoff, for free.
 - **Rust:** a crate with just the core binding, `Namespace` and the `iso`
   surface. Synchronous, without assemblies, tokio, YAML, crossterm or uuid.
   Our host is deliberately "two imports, a mount table, nothing else", and
-  we would like it to *be* featherweight rather than wrap it.
+  we would like it to *be* featherweight rather than wrap it. *Since
+  migrating:* this matters less than we thought. Our driver on
+  `featherweight-runtime` pulls 135 crates and our own host pulls 147,
+  because the runtime builds Wasmtime without default features. What we'd
+  still value is the synchronous API, for an embedder with no executor.
 - **JS:** `featherweight/host/browser` published as an ES module (its
   `package.json` is `"private": true` today), with the same turn and
   checkpoint API as Rust. Our debugger runs in the browser.
@@ -194,15 +214,70 @@ the network handoff, for free.
 10. **A capability profile for USB devices** in the style of spec 14, so the
     `services/usb` grant we serve isn't ours alone.
 
-## What we'll do on our side regardless
+## Found while migrating
 
-1. Move the guest and both of our hosts to the spec 11 core binding.
-2. Rename to the spec 04/09 paths (console, `time/now_unix_ns`,
-   `time/monotonic`), and move `iso/config` to a `config` grant.
-3. Declare a format that can carry bytes, and encode payloads in it.
-4. Port the network from `iso/net` to `services/network` (spec 15).
-5. Write a `WasmBlockDriver` adapter so `fw` can host containers in plain
-   run mode, while our own host keeps the debugger until items 1–3 exist.
+Smaller things, most of them one-line fixes. Each cost us a debugging
+session, and each is written up with evidence in the migration log.
+
+11. **Refuse a path you don't serve; don't answer it absent.**
+    - An `iso/` path the runtime doesn't serve (`iso/net/events`) reads as
+      *absent*, and so does a path `structfs-net` has no template for
+      (`tcp/ready/wait/100`).
+    - Absent means "nothing yet" to a polling reader. Our kernel believed
+      it had a quiet network edge in the first case, and in the second it
+      spun 454,833 times without ever reading the lens.
+    - `not_found` (or `invalid_path`) for paths outside a store's
+      templates would make capability probing and polling safe.
+12. **A deadline on readiness waits.**
+    - `tcp/ready/wait` parks with no bound, and a kernel always has one: a
+      timer, a shutdown to notice.
+    - The spec's route is watches plus the mailbox. That's refused under
+      `Determinism::Simulation`, and it mixes readiness events into the
+      queue debugger requests arrive on.
+    - `tcp/ready/wait/{ms}`, or a deadline on any parking read, would do.
+      Without it we sleep on `iso/time/after/{20}` between looks.
+13. **A public core-binding linker.**
+    - The `structfs.read/write` import bodies are `pub(super)` in
+      `core_wasm/imports.rs`, so a driver that wants the core ABI with its
+      own run loop rewrites them, and drifts from upstream's checks
+      (transfer cap, `check_host`, `sample_caller`).
+    - Something like `core_wasm::add_to_linker(&mut Linker<T>, accessor)`
+      would let a driver change only the loop.
+14. **`Namespace::write` with a raw record.**
+    - `Record::raw(bytes, application/cbor)` is refused with
+      `UnsupportedFormat("application/cbor")`, though CBOR is supported:
+      the stores beneath take values, so the caller has to decode first.
+    - Either decode a raw record with the format it names, or say that
+      values are required.
+15. **`fw` defaults.**
+    - A block's `stdio` defaults to `null`, so a one-block assembly's
+      output vanishes silently. Default the public block to `host`, or
+      warn.
+    - SIGTERM kills `fw` without requesting an assembly shutdown, so a
+      container's init never gets its SIGTERM (nginx and gunicorn are cut
+      off mid-flight). `assembly.shutdown(timeout)` already does the right
+      thing; the first SIGTERM/SIGINT should use it.
+16. **Spec 11 clarifications.**
+    - Say what alignment `block_alloc` must give.
+    - Say where a host gets the ret record it passes to `manifest`. The
+      prose has the host fill records through `block_alloc`, but for
+      `manifest` the guest fills it and the host supplies the pointer.
+17. **Spec 04 and the runtime disagree on `random/bytes` under JSON.**
+    The spec says a JSON block gets a codec error. `fw` answered *found*.
+
+## What we've done on our side
+
+Done, on `featherweight-migration`, one commit per step:
+
+1. The guest and both of our hosts speak the spec 11 core-wasm binding.
+2. Spec 04/09 path names, with `config` and `services/telemetry` as
+   grants.
+3. Payloads in CBOR, translated at the boundary so the kernel is
+   unchanged.
+4. The network on `services/network` (spec 15): `tcp/listen`, the
+   `tcp/ready` lens, accept, rx, tx, interest, close.
+5. `zaqaru-featherweight`, a `WasmBlockDriver` on `featherweight-runtime`
+   from crates.io.
 
 We'd rather contribute items 1–3 than wait for them. If the shape above is
 roughly right, we can open a design PR against `isotope/spec` with zaqaru's
