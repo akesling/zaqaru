@@ -44,12 +44,12 @@ function replayMounts() {
   const manifest = JSON.parse(container.manifest());
   check("the manifest names the container", manifest.name === "zaqaru-container", manifest.name);
   const status = container.boot();
-  const out = text(container.readback(["iso", "console", "stdout"]) ?? new Uint8Array());
+  const out = text(container.readback(["iso", "console", "tx"]) ?? new Uint8Array());
   check("the replay exits 0", status === 0, `status ${status}`);
   check("the replay prints what the recording printed", out === expected, JSON.stringify({ out, expected }));
   const statistics = container.value("statistics");
   check("a finished container reports its cost", statistics.retired > 0, JSON.stringify(statistics));
-  const timeline = text(container.readback(["iso", "log", "timeline"]) ?? new Uint8Array());
+  const timeline = text(container.readback(["services", "telemetry", "timeline"]) ?? new Uint8Array());
   check("the timeline stamps every traced syscall", /^\d+ \d+ \d+ \w+\n/.test(timeline), timeline.slice(0, 80));
   check("the trace was on in the recording", (container.readback(["iso", "log", "debug"]) ?? []).length > 0);
   globalThis.total = statistics.retired;
@@ -74,7 +74,7 @@ function replayMounts() {
   check("stepping takes many steps", steps > 20, `${steps}`);
   check("stepping exits 0", status === 0);
   check("a stopped container lists its processes", asked && asked.processes[0].pid === 1, JSON.stringify(asked));
-  const out = text(container.readback(["iso", "console", "stdout"]));
+  const out = text(container.readback(["iso", "console", "tx"]));
   check("stepping prints the same output", out === expected);
   check("stepping retires the same count", container.value("statistics").retired === globalThis.total);
 }
@@ -100,12 +100,12 @@ function replayMounts() {
   for (let step = 1; step <= 6; step++) original.step(step * 100000);
   const snapshot = original.snapshot();
   const status = original.boot();
-  const out = text(original.readback(["iso", "console", "stdout"]));
+  const out = text(original.readback(["iso", "console", "tx"]));
   const memory = original.snapshot().memory;
   const restored = await original.restore(snapshot);
   const restoredStatus = restored.boot();
   check("a restored container exits the same", restoredStatus === status);
-  check("a restored container prints the same", text(restored.readback(["iso", "console", "stdout"])) === out);
+  check("a restored container prints the same", text(restored.readback(["iso", "console", "tx"])) === out);
   const restoredMemory = restored.snapshot().memory;
   let first = -1;
   if (memory.length !== restoredMemory.length) first = -2;
@@ -164,7 +164,7 @@ function replayMounts() {
   const restored = await container.restore(store.snapshot(5));
   check("a container restores from a sparse checkpoint", restored.value("statistics").retired === store.at(5));
   const finished = restored.boot();
-  check("and runs to the same end", finished === 0 && text(restored.readback(["iso", "console", "stdout"])) === expected);
+  check("and runs to the same end", finished === 0 && text(restored.readback(["iso", "console", "tx"])) === expected);
   console.log(`     ${store.length} checkpoints hold ${(store.held / 1048576).toFixed(1)} MB; ${(store.naive / 1048576).toFixed(0)} MB as full copies`);
 }
 
@@ -190,11 +190,11 @@ function replayMounts() {
     if (turn.kind === KIND.IDLE) continue;
     store.add(container.value("statistics").retired, container);
   }
-  const out = text(container.readback(["iso", "console", "stdout"]));
+  const out = text(container.readback(["iso", "console", "tx"]));
   check("a live run finishes", status === 0);
   check("a live run prints what the recorded run printed", out === expected, JSON.stringify(out));
   check("a live run was recorded", recording.length > 10, `${recording.length} answers`);
-  const timeline = text(container.readback(["iso", "log", "timeline"]) ?? new Uint8Array());
+  const timeline = text(container.readback(["services", "telemetry", "timeline"]) ?? new Uint8Array());
   check("a live run has a timeline", timeline.split("\n").length > 10);
   // Back into the past of the live run: a checkpoint's mounts replay the
   // recording from where the checkpoint was taken.
@@ -202,7 +202,7 @@ function replayMounts() {
   const past = await container.restore(store.snapshot(index));
   check("a checkpoint of a live run restores", past.value("statistics").retired === store.at(index));
   const again = past.boot();
-  check("and re-executes against the recording to the same end", again === 0 && text(past.readback(["iso", "console", "stdout"])) === out);
+  check("and re-executes against the recording to the same end", again === 0 && text(past.readback(["iso", "console", "tx"])) === out);
 }
 
 // 7. The edge: a server inside the container, and this process as its
@@ -236,7 +236,7 @@ if (serverPath) {
   check("the net path shows the listener on 0.0.0.0:8080, held by pid 1", listener?.state.listening.address === "0.0.0.0:8080" && listener.holders.join() === "1", JSON.stringify(net));
   check("the guest published its listener", edge.reachable(8080));
   check("the guest answered the request", answered === "pong\n", JSON.stringify(answered));
-  check("the guest read the request", text(container.readback(["iso", "console", "stdout"]) ?? new Uint8Array()) === "listening on 8080\nread 5: ping\n", JSON.stringify(text(container.readback(["iso", "console", "stdout"]) ?? new Uint8Array())));
+  check("the guest read the request", text(container.readback(["iso", "console", "tx"]) ?? new Uint8Array()) === "listening on 8080\nread 5: ping\n", JSON.stringify(text(container.readback(["iso", "console", "tx"]) ?? new Uint8Array())));
   check("the server exited", status === 0, String(status));
 }
 
@@ -296,7 +296,7 @@ if (serverPath) {
   // Prepared, the memory has less in it: the flushed blocks are zero. Not
   // fewer pages — a freed block shares its pages with what lives on — but
   // zeros, which is what the file's compression sees.
-  const naive = (await gzip(encode({ at, stackPointer: original.stackPointer, length: memory.length, pages, mounts: mounts.save({ drop: ["iso/log"] }) }))).length;
+  const naive = (await gzip(encode({ at, stackPointer: original.stackPointer, length: memory.length, pages, mounts: mounts.save({ drop: ["iso/log", "services/telemetry"] }) }))).length;
   const prepared = changedSince(freshMemory, new Uint8Array(original.memory.buffer));
   const before = prepared.size;
   const omitted = omit(prepared, cacheRanges, freshMemory.length);
@@ -305,7 +305,7 @@ if (serverPath) {
   console.log(`     ${pages.size} pages changed; ${flushed.flushed} blocks (${(flushed.bytes / 1024).toFixed(0)} KB) flushed → ${before}; ${omitted} cached and ${gapped} unmapped left out → ${prepared.size}`);
   pages.clear();
   for (const [k, v] of prepared) pages.set(k, v);
-  const file = encode({ at, stackPointer: original.stackPointer, length: memory.length, pages, refill: true, mounts: mounts.save({ drop: ["iso/log"] }) });
+  const file = encode({ at, stackPointer: original.stackPointer, length: memory.length, pages, refill: true, mounts: mounts.save({ drop: ["iso/log", "services/telemetry"] }) });
   const compressed = await gzip(file);
   check("the file compresses", compressed.length < file.length / 2, `${compressed.length} of ${file.length}`);
   check("a prepared file is smaller than the memory as it stood", compressed.length < naive * 0.8, `${compressed.length} vs ${naive}`);
@@ -328,7 +328,7 @@ if (serverPath) {
   check("a gzip snapshot still inflates", (await inflate(compressed)).length === file.length);
   check("repeated pages are stored once", file.length < pages.size * 4096, `${file.length} for ${pages.size} pages`);
   const table = MountTable.load(read.mounts);
-  check("the console came through the file", text(table.readback(["iso", "console", "stdout"]) ?? new Uint8Array()) === text(original.readback(["iso", "console", "stdout"]) ?? new Uint8Array()));
+  check("the console came through the file", text(table.readback(["iso", "console", "tx"]) ?? new Uint8Array()) === text(original.readback(["iso", "console", "tx"]) ?? new Uint8Array()));
   check("the logs were dropped", (table.readback(["iso", "log", "debug"]) ?? new Uint8Array()).length === 0);
   // Recording, as the worker's live run does: a run that continues from a
   // file records from the file's instant on.
@@ -347,7 +347,7 @@ if (serverPath) {
   const status = original.boot();
   const continuedStatus = continued.boot();
   check("the continued run exits the same", continuedStatus === status && status === 0);
-  check("and prints the same", text(continued.readback(["iso", "console", "stdout"])) === text(original.readback(["iso", "console", "stdout"])));
+  check("and prints the same", text(continued.readback(["iso", "console", "tx"])) === text(original.readback(["iso", "console", "tx"])));
   check("the continued run was recorded", recording.length > 0, `${recording.length} answers`);
   console.log(`     ${pages.size} pages, ${(file.length / 1024).toFixed(0)} KB, ${(compressed.length / 1024).toFixed(0)} KB compressed`);
 }
@@ -378,13 +378,13 @@ if (serverPath) {
   const observed = mounts.observe();
   const whole = await Container.instantiate(module, mounts);
   whole.boot();
-  const timeline = text(whole.readback(["iso", "log", "timeline"])).trim().split("\n").length;
+  const timeline = text(whole.readback(["services", "telemetry", "timeline"])).trim().split("\n").length;
   check("the exchanges were observed", observed.length > 10, `${observed.length}`);
   check("every exchange is stamped with a syscall on the timeline", observed.every((e) => Number.isInteger(e.syscall) && e.syscall <= timeline), JSON.stringify(observed.slice(0, 3)));
   check("the stamps never go backwards", observed.every((e, i) => i === 0 || e.syscall >= observed[i - 1].syscall));
-  check("the clock and the console are among them", observed.some((e) => e.op === "read" && /^iso\/(time|random)\//.test(e.path)) && observed.some((e) => e.op === "write" && e.path === "iso/console/stdout"), JSON.stringify(observed.map((e) => e.path).slice(0, 12)));
+  check("the clock and the console are among them", observed.some((e) => e.op === "read" && /^iso\/(time|random)\//.test(e.path)) && observed.some((e) => e.op === "write" && e.path === "iso/console/tx"), JSON.stringify(observed.map((e) => e.path).slice(0, 12)));
   check("the log and the server are not", observed.every((e) => !e.path.startsWith("iso/log") && !e.path.startsWith("iso/server")));
-  const stdout = observed.find((e) => e.path === "iso/console/stdout");
+  const stdout = observed.find((e) => e.path === "iso/console/tx");
   check("a text exchange keeps its text", stdout && stdout.text !== null && stdout.text.startsWith("child said"), JSON.stringify(stdout));
   // A restored container re-executes exchanges the run already logged, so
   // a copy of the table does not log.

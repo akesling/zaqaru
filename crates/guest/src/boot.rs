@@ -269,7 +269,7 @@ pub unsafe extern "C" fn zaqaru_stop_at_board(kind: i32, target: i64, bound: i64
             push_decimal(&mut line, hold.map_or(0, |h| h.instructions) as i64);
             line.push(' ');
             push_decimal(&mut line, system.retired() as i64);
-            let _ = HostStore::default().write(&[b"zaqaru", b"progress"], line.as_bytes());
+            let _ = HostStore::default().write(paths::TELEMETRY_PROGRESS, line.as_bytes());
         }
         stalled = if last == Some(here) { stalled + 1 } else { 0 };
         last = Some(here);
@@ -332,7 +332,7 @@ fn boot() -> Result<System<'static, HostStore>, i32> {
         // `SIGSEGV` rather than a read of whatever is at address zero.
         Enforcement::Mapped,
     );
-    // Whether the host asked for the plain interpreter: `/iso/config/bytecode`
+    // Whether the host asked for the plain interpreter: `config/bytecode`
     // holding `0`. The default, and the absence of the mount, is the
     // accelerator.
     let cache = match interpret_only(&mut HostStore::default()) {
@@ -435,7 +435,7 @@ fn interpret_only(store: &mut HostStore) -> bool {
         && answer.first().is_some_and(|byte| *byte == b'0')
 }
 
-/// Writes what the run cost to `/iso/log/statistics`.
+/// Writes what the run cost to `services/telemetry/statistics`.
 ///
 /// Two numbers and no rate: instructions retired and blocks decoded, across
 /// every process the container had, living or gone — a container that forks
@@ -453,7 +453,7 @@ fn report_statistics(system: &mut System<'_, HostStore>) {
     message.push('\n');
     let _ = Store::write(
         &mut system.current().kernel.store,
-        paths::LOG_STATISTICS,
+        paths::TELEMETRY_STATISTICS,
         message.as_bytes(),
     );
 }

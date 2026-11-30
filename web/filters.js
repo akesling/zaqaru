@@ -33,7 +33,7 @@ export function isEmpty(spec) {
 
 /// A host path as the dropdown groups it: its segments up to the first
 /// that names one of many (a connection's number, a pid), at most three —
-/// `iso/net/conn`, `iso/time/monotonic_ns`.
+/// `iso/net/conn`, `iso/time/monotonic`.
 export function pathGroup(path) {
   const parts = path.split("/").filter(Boolean);
   const out = [];

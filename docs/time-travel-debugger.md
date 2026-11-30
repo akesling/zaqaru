@@ -106,7 +106,7 @@ The paths the store serves, all read-only:
 
 | path | value |
 | --- | --- |
-| `statistics` | retired, accelerated, decoded, current pid; the line `/iso/log/statistics` carries at exit, as a value, at any time |
+| `statistics` | retired, accelerated, decoded, current pid; the line `services/telemetry/statistics` carries at exit, as a value, at any time |
 | `processes` | every process: pid, parent, `exe` (the path it was started from) and `comm` (the basename of what `execve` was asked to run — a script's name, not its interpreter's — or the name it set with `prctl`), state, exit status if unreaped, and each thread's tid and state, with what it is parked on. The stall report, structured |
 | `processes/{pid}/threads/{tid}/registers` | the sixteen general registers, `rip`, the segment base, the flags as materialised, and `flags_stale` (see below) |
 | `processes/{pid}/maps` | the VMA tree, the fields `/proc/self/maps` shows |
@@ -152,7 +152,7 @@ the same output, the same retired count, and the same description of the
 machine at the end. (Not the same memory: a question's answer is built on
 the kernel's heap, whose layout the guest cannot see.)
 
-The syscall trace stays where it is (`/iso/config/trace` on,
+The syscall trace stays where it is (`config/trace` on,
 `/iso/log/debug` out), and each line gains the retired count at which the
 call was made, so the trace is a time axis the page can seek by.
 
@@ -479,7 +479,7 @@ when given a snapshot) and a seek re-executes at most that far.
 
 ## Out of scope, and noted
 
-The kernel reads its configuration at `/iso/config/{trace,bytecode}`.
+The kernel reads its configuration at `config/{trace,bytecode}`.
 The spec puts configuration at `/config/`, wired by the assembly, and
 reserves `/iso/` for runtime services. That is a pre-existing divergence
 this design does not fix and does not extend; it is recorded here so it

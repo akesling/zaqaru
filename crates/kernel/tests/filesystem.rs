@@ -176,8 +176,14 @@ impl ConsoleStore {
 
 impl Store for ConsoleStore {
     fn read(&mut self, path: &[&[u8]], into: &mut Vec<u8>) -> StoreOutcome {
-        if path == kernel::paths::CONSOLE_STDIN && !self.input.is_empty() {
-            into.extend_from_slice(&self.input);
+        // The console's input queue: `rx/{max}` takes up to `max` bytes, and
+        // an empty answer is the end of input.
+        if let Some((&max, prefix)) = path.split_last()
+            && prefix == kernel::paths::CONSOLE_INPUT
+        {
+            let max: usize = std::str::from_utf8(max).expect("utf-8").parse().expect("a count");
+            let taken: Vec<u8> = self.input.drain(..max.min(self.input.len())).collect();
+            into.extend_from_slice(&taken);
             return StoreOutcome::Present;
         }
         if path == kernel::paths::RANDOM_SEED
@@ -1353,8 +1359,8 @@ fn write_follows_the_descriptor_rather_than_its_number() {
     assert_eq!(fixture.call(number::READ, [1, buffer, 32, 0, 0, 0]), 20);
 }
 
-/// Standard input's bytes come from the host, which is the only path in the
-/// system that reads through the `ll-store` boundary.
+/// Standard input's bytes come from the host, through the console's input
+/// queue.
 #[test]
 fn standard_input_reads_through_the_store() {
     let mut fixture = fixture("stdin");
@@ -1363,10 +1369,24 @@ fn standard_input_reads_through_the_store() {
     let buffer = fixture.arena.buffer(64);
     assert_eq!(fixture.call(number::READ, [0, buffer, 64, 0, 0, 0]), 17);
     assert_eq!(fixture.arena.read(buffer, 17), b"typed by a human\n");
-    // The offset advances, so a second read reports end of input rather than
-    // the same bytes again — a stream that never ends is one every reader
-    // loops on forever.
+    // The queue gave its bytes up, so a second read reports end of input
+    // rather than the same bytes again — a stream that never ends is one
+    // every reader loops on forever.
     assert_eq!(fixture.call(number::READ, [0, buffer, 64, 0, 0, 0]), 0);
+}
+
+/// A read asks the queue for no more than the reader's buffer holds, and
+/// what it leaves is there for the next.
+#[test]
+fn standard_input_is_taken_a_buffer_at_a_time() {
+    let mut fixture = fixture("stdin-pieces");
+    fixture.kernel.store.input = b"typed by a human\n".to_vec();
+
+    let buffer = fixture.arena.buffer(64);
+    assert_eq!(fixture.call(number::READ, [0, buffer, 5, 0, 0, 0]), 5);
+    assert_eq!(fixture.arena.read(buffer, 5), b"typed");
+    assert_eq!(fixture.call(number::READ, [0, buffer, 64, 0, 0, 0]), 12);
+    assert_eq!(fixture.arena.read(buffer, 12), b" by a human\n");
 }
 
 #[test]

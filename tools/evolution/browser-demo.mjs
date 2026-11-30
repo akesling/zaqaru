@@ -57,7 +57,7 @@ async function executor(bytes, mounts) {
 }
 
 function stdout(container) {
-  const answer = container.mounts.read(['iso', 'console', 'stdout'].map(s => new TextEncoder().encode(s)));
+  const answer = container.mounts.read(['iso', 'console', 'tx'].map(s => new TextEncoder().encode(s)));
   check(!answer.error, `stdout read failed: ${answer.error}`);
   return text(answer.ok ?? new Uint8Array());
 }

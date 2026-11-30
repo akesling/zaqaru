@@ -2548,7 +2548,7 @@ impl<'a, S: Store, M: Machine> Kernel<'a, S, M> {
             // microseconds where that one has nanoseconds. Older than the
             // clock it duplicates and still what a shell reaches for.
             // How fine the clock is. One nanosecond, which is what the
-            // store's paths are denominated in — `/iso/time/monotonic_ns` —
+            // store's paths are denominated in — `/iso/time/monotonic` —
             // and therefore the truth rather than a flattering round number.
             // A program that reads this to decide how long to sleep between
             // polls is entitled to the real answer.

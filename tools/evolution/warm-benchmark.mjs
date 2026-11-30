@@ -29,7 +29,7 @@ async function execute(variant) {
   const start = performance.now();
   const status = ex.zaqaru_run(-1n);
   const executionMs = performance.now() - start;
-  const stdout = text(container.mounts.readback(['iso', 'console', 'stdout']) ?? new Uint8Array());
+  const stdout = text(container.mounts.readback(['iso', 'console', 'tx']) ?? new Uint8Array());
   const expected = variant.manifest.expected;
   check(status === expected.status && stdout === expected.stdout, 'exit status or output mismatch');
   check(container.value('statistics').retired === expected.totalRetired, 'retirement mismatch');

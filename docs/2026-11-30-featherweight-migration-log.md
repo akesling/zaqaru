@@ -126,3 +126,98 @@ a value that never crosses this boundary.
 `zaqaru/progress` during a run toward an instant, and `web/zaqaru.js`
 intercepts it before the mount table. Under featherweight that path is
 unwired and would be refused. Stage 2 has to move it under a grant.
+
+**[featherweight] The stage 1 module under the published `fw` (0.5.0, from
+crates.io).** Run as a one-block assembly:
+`{"assembly":"zaqaru","blocks":{"container":"module.wasm"},"public":"container"}`.
+
+- **Memory.** With the default 64 MiB cap it fails at instantiation:
+  "forcing trap when growing memory to 84738048 bytes". The module's
+  *initial* memory is about 81 MiB (a 16 MiB transfer arena, the image,
+  the guest's data). `--memory-limit 1G` gets past it. This is ask 4, and
+  it bites before a single instruction runs: no zaqaru container can start
+  under `fw` defaults.
+- **Exports.** The core loader accepted the extra `zaqaru_*` exports
+  without complaint, as hoped.
+- **Paths.** With the limit raised, the container ran and exited 0 but
+  printed nothing: stage 1 still wrote `iso/console/stdout`, which `fw`
+  doesn't serve. That's expected; stage 2 fixes it.
+
+## Stage 2: Isotope's path names
+
+**What changed.**
+
+| was | now |
+|---|---|
+| `iso/console/stdin` (read whole, at an offset) | `iso/console/rx/{max}` (a queue) |
+| `iso/console/{stdout,stderr}` | `iso/console/{tx,err}` |
+| `iso/time/realtime_ns` | `iso/time/now_unix_ns` |
+| `iso/time/monotonic_ns` | `iso/time/monotonic` |
+| `iso/config/{trace,bytecode}` | `config/{trace,bytecode}`, a grant |
+| `iso/log/{statistics,timeline}` | `services/telemetry/{statistics,timeline}`, a grant |
+| `zaqaru/progress` | `services/telemetry/progress` |
+
+`iso/log/{error,debug}`, `iso/random/bytes/32`, `iso/shutdown/*`,
+`iso/self/interface` and `iso/server/requests/pending` already had the
+spec's names. `iso/net` stays until stage 4.
+
+The kernel names live in one place (`crates/kernel/src/paths.rs`), so the
+kernel change was small. The cost was in the hosts, the tests, the page
+(`web/worker.js` reads the console and the timeline back by path) and the
+docs. Eleven files outside the kernel carried a path literal.
+
+**Tests.** All pass, apart from the two known GCC 14 failures. A new
+kernel test checks that a short read takes only what the buffer holds and
+leaves the rest of the queue for the next read. JS smoke test 81/81, page
+unit tests 90/90, `tools/evolution` 5/5.
+
+**[zaqaru] stdin was never wired.** No host, Rust or JS, mounted anything
+at `iso/console/stdin`. Every container has always read end-of-input.
+The old path read the *whole* input at an offset, a file pretending to be
+a stream. The new one takes from a queue, which is how a real terminal
+and featherweight's console behave. An absent answer from `rx` means
+"nothing yet", and the kernel has no way to wait on the console, so it
+still answers end-of-input. That's correct for every host we have, and
+wrong for an interactive `fw` console. Waiting needs the kernel to watch
+`iso/console/ready` like it watches the edge, which is real work.
+
+**[zaqaru] The timeline is no longer echoed.** `zaqaru run --trace` used
+to echo each timeline line to stderr, because the timeline lived under the
+`iso/log` mount, which is teed for diagnostics. Telemetry is a quiet sink
+now. Nobody read those lines, but it is a visible change.
+
+**[featherweight] Spec 13's "suggested names" are just enough.** `config`
+and `services/telemetry` both come from its list of suggested names, so
+choosing them took no deliberation. What's missing is any schema for
+them. Is telemetry a write-only append log? Records or text? We picked a
+write-only append sink of text, which is what our host had already.
+
+**[featherweight] The stage 2 module under `fw`, with `--memory-limit
+1G`.** It now exits 126, zaqaru's "stopped on something unimplemented",
+with no output and nothing written to the console or the log. The
+transcript (`fw --record`) shows why, and it's all encoding:
+
+- Every read comes back JSON-encoded, because our manifest declares
+  `application/json`.
+  - Time arrives as a JSON integer, which our decimal parser happens to
+    accept.
+  - `iso/server/requests/pending` is `[]`, which our JSON parser accepts.
+  - `iso/shutdown/requested` is `false`. zaqaru treats *any* present
+    answer as "stop", so the container thinks it was asked to shut down
+    on its first slice.
+  - `iso/random/bytes/32` is answered "found" with a `bytes` value. Spec
+    04 says a JSON block should get a codec error here, so either the spec
+    or the runtime is out of date. Either way, what crosses isn't 32 raw
+    bytes.
+- Unwired grants (`config/*`, `services/usb/*`) are refused with
+  `permission_denied` and a clear message ("path is not wired into this
+  namespace"). That's exactly what our kernel already expects of a
+  missing mount.
+- `iso/net/events` reads as **absent**, not refused. An `iso/` path the
+  runtime doesn't serve is indistinguishable from one with nothing in it
+  yet. For a guest probing capabilities that's a trap: zaqaru concluded it
+  had a network edge that was merely quiet. The runtime should refuse an
+  unknown `iso/` path (`not_found` or `invalid_path`) rather than answer
+  absent.
+
+So stage 3 is the one that makes `fw` work, not just a nicety.

@@ -787,7 +787,7 @@ impl<'a, S: Store> Process<'a, S> {
             }
         }
         stamp.push('\n');
-        let _ = self.kernel.store.write(crate::paths::LOG_TIMELINE, stamp.as_bytes());
+        let _ = self.kernel.store.write(crate::paths::TELEMETRY_TIMELINE, stamp.as_bytes());
     }
 
     /// Delivers a signal, or reports what its default action does.

@@ -1,4 +1,10 @@
-//! The `/iso` paths the kernel speaks downward.
+//! The paths the kernel speaks downward.
+//!
+//! Isotope's names where Isotope has one: `iso/` is the runtime's own
+//! surface (spec 04, and the POSIX closure's console in spec 09), and
+//! anything else a container needs — configuration, telemetry, the network,
+//! devices — is a *grant* the assembly wires in, never a branch of `iso/`
+//! (spec 13, *Reserved runtime paths*).
 //!
 //! Every one of them is a *mount point* as far as the kernel is concerned:
 //! what a path is backed by is decided by the host's mount table at boot,
@@ -10,10 +16,14 @@
 //! namespace. A container calling `stat("/iso")` gets `ENOENT`. The
 //! courtyard's service gate is not an address in town.
 
-/// Guest standard input, output and error.
-pub const CONSOLE_STDIN: &[&[u8]] = &[b"iso", b"console", b"stdin"];
-pub const CONSOLE_STDOUT: &[&[u8]] = &[b"iso", b"console", b"stdout"];
-pub const CONSOLE_STDERR: &[&[u8]] = &[b"iso", b"console", b"stderr"];
+/// Guest standard input, output and error: Isotope's console (spec 09).
+///
+/// Input is a queue rather than a file: a read of `rx/{max}` takes up to
+/// `max` bytes, an empty answer is the end of input, and an absent one is
+/// "nothing yet". Output is whole chunks written to `tx` and `err`.
+pub const CONSOLE_INPUT: &[&[u8]] = &[b"iso", b"console", b"rx"];
+pub const CONSOLE_STDOUT: &[&[u8]] = &[b"iso", b"console", b"tx"];
+pub const CONSOLE_STDERR: &[&[u8]] = &[b"iso", b"console", b"err"];
 
 /// The boot seed for the kernel's random generator. Thirty-two bytes, taken
 /// once: everything a container ever reads from `/dev/urandom` or
@@ -34,19 +44,20 @@ pub const RANDOM_SEED: &[&[u8]] = &[b"iso", b"random", b"bytes", b"32"];
 /// which can jump backwards when the host's is corrected, and `MONOTONIC`
 /// only ever moves forward and means nothing as a date.
 ///
-/// Nanoseconds as a decimal integer rather than the spec's ISO 8601 and
-/// counter forms: every caller here is `clock_gettime`, which wants a
-/// `timespec`, and going through a formatted date to reach one would mean
-/// parsing a calendar in the kernel to produce a number the host already
-/// had. This is the ns-typed extension the design proposes to isotope.
+/// Nanoseconds, in the POSIX closure's `time/now_unix_ns` (spec 09) rather
+/// than spec 04's ISO 8601 `time/now`: every caller here is
+/// `clock_gettime`, which wants a `timespec`, and going through a formatted
+/// date to reach one would mean parsing a calendar in the kernel to produce
+/// a number the host already had. `time/monotonic` counts nanoseconds from
+/// the Block's start, which is what Linux's `CLOCK_BOOTTIME` means too.
 ///
 /// A container with no `/iso/time` mount has no clock, and asking what time
 /// it is fails rather than inventing an answer — the same capability
 /// decision as [`RANDOM_SEED`], for a stronger reason: a plausible wrong
 /// time is a signed certificate that verifies, an expiry that has not
 /// passed, and a log that says the wrong thing.
-pub const TIME_REALTIME: &[&[u8]] = &[b"iso", b"time", b"realtime_ns"];
-pub const TIME_MONOTONIC: &[&[u8]] = &[b"iso", b"time", b"monotonic_ns"];
+pub const TIME_REALTIME: &[&[u8]] = &[b"iso", b"time", b"now_unix_ns"];
+pub const TIME_MONOTONIC: &[&[u8]] = &[b"iso", b"time", b"monotonic"];
 
 /// The network edge. A container with nothing mounted here has `lo` and
 /// nothing else, which is exactly a Linux network namespace with no
@@ -65,18 +76,25 @@ pub const USB: &[&[u8]] = &[b"services", b"usb"];
 /// into one stream that nobody can separate afterwards.
 pub const LOG_ERROR: &[&[u8]] = &[b"iso", b"log", b"error"];
 
-/// Where a syscall trace goes when one is asked for.
+/// Where a syscall trace goes when one is asked for: the debug log level.
 ///
 /// Separate from the error log because it is a different kind of thing: the
 /// error log carries what went wrong, and this carries what happened. A run
 /// that succeeds writes nothing to the first and everything to the second.
 pub const LOG_DEBUG: &[&[u8]] = &[b"iso", b"log", b"debug"];
+/// The telemetry grant: what a container reports about its own run, for a
+/// host that asked to know. Isotope's log has four levels and nothing else,
+/// and these are records rather than messages, so they go to a granted
+/// service under the name spec 13 suggests for one. A container with
+/// nothing wired here pays one refused write for each.
+pub const TELEMETRY: &[&[u8]] = &[b"services", b"telemetry"];
+
 /// Beside the trace, when tracing: one line per syscall, `retired pid tid
 /// name`, with the container-wide retired count at which the call was
 /// made. The trace is for reading; this is the time axis a debugger seeks
 /// by, kept apart so that the trace's format — which tools diff against a
 /// native `strace` — does not change.
-pub const LOG_TIMELINE: &[&[u8]] = &[b"iso", b"log", b"timeline"];
+pub const TELEMETRY_TIMELINE: &[&[u8]] = &[b"services", b"telemetry", b"timeline"];
 
 /// What the run cost, written once as the container exits.
 ///
@@ -87,17 +105,21 @@ pub const LOG_TIMELINE: &[&[u8]] = &[b"iso", b"log", b"timeline"];
 /// because it is a summary rather than a record.
 ///
 /// A host that mounts nothing here learns nothing and the container pays
-/// one failed write, which is the same bargain every other `/iso` path
-/// makes.
-pub const LOG_STATISTICS: &[&[u8]] = &[b"iso", b"log", b"statistics"];
+/// one failed write, which is the same bargain every other path makes.
+pub const TELEMETRY_STATISTICS: &[&[u8]] = &[b"services", b"telemetry", b"statistics"];
+
+/// Where a run toward an instant has got to, written while it runs: `time
+/// instructions retired`, for whoever is waiting on it.
+pub const TELEMETRY_PROGRESS: &[&[u8]] = &[b"services", b"telemetry", b"progress"];
 
 /// Whether to trace. Read once, at the first syscall.
 ///
 /// A mount rather than a flag, because the kernel has no other channel: the
 /// host interface is the store, so a question the host wants to answer is a
-/// path the host mounts. A container whose embedder mounts nothing here
-/// traces nothing and pays one failed read for the privilege.
-pub const CONFIG_TRACE: &[&[u8]] = &[b"iso", b"config", b"trace"];
+/// path the host mounts. Configuration is a grant like any other — spec 13
+/// suggests `config` for it — so a container whose embedder wires nothing
+/// there traces nothing and pays one failed read for the privilege.
+pub const CONFIG_TRACE: &[&[u8]] = &[b"config", b"trace"];
 /// The isotope Server Protocol's non-blocking request batch: what the
 /// outside wants from the container's own store. See `crate::server`.
 pub const SERVER_PENDING: &[&[u8]] = &[b"iso", b"server", b"requests", b"pending"];
@@ -105,7 +127,7 @@ pub const SERVER_PENDING: &[&[u8]] = &[b"iso", b"server", b"requests", b"pending
 pub const SELF_INTERFACE: &[&[u8]] = &[b"iso", b"self", b"interface"];
 /// `0` to run without the bytecode accelerator; anything else, or nothing,
 /// runs with it.
-pub const CONFIG_BYTECODE: &[&[u8]] = &[b"iso", b"config", b"bytecode"];
+pub const CONFIG_BYTECODE: &[&[u8]] = &[b"config", b"bytecode"];
 
 /// Where the exit status goes when the process is finished.
 ///

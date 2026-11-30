@@ -145,7 +145,7 @@ fn a_failing_store_becomes_an_errno() {
     let logged = String::from_utf8(kernel.store.contents(paths::LOG_ERROR)).expect("utf-8");
     assert_eq!(
         logged,
-        "kernel: the store at /iso/console/stdout failed: the sink refused it"
+        "kernel: the store at /iso/console/tx failed: the sink refused it"
     );
 }
 

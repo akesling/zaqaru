@@ -127,7 +127,7 @@ fn boot(module: &Path, mounts: host::store::MountTable) -> (i32, String) {
 
     let written = container
         .mounts()
-        .read(&[b"iso".to_vec(), b"console".to_vec(), b"stdout".to_vec()])
+        .read(&[b"iso".to_vec(), b"console".to_vec(), b"tx".to_vec()])
         .ok()
         .flatten()
         .unwrap_or_default();
@@ -191,8 +191,8 @@ int main(void) {
         .expect("instantiate");
     let status = whole.boot().expect("run in one call");
     let (out, stats) = (
-        readback(&mut whole, &[b"iso", b"console", b"stdout"]),
-        readback(&mut whole, &[b"iso", b"log", b"statistics"]),
+        readback(&mut whole, &[b"iso", b"console", b"tx"]),
+        readback(&mut whole, &[b"services", b"telemetry", b"statistics"]),
     );
     assert_eq!(status, 0);
     assert_eq!(out, "child said 8999995500000500000 and exited 3\n");
@@ -226,8 +226,8 @@ int main(void) {
     assert!(steps > 20, "the run took only {steps} steps, so stepping was not exercised");
     assert!(asked_while_running);
     assert_eq!(stepped_status, status);
-    assert_eq!(readback(&mut stepped, &[b"iso", b"console", b"stdout"]), out);
-    assert_eq!(readback(&mut stepped, &[b"iso", b"log", b"statistics"]), stats);
+    assert_eq!(readback(&mut stepped, &[b"iso", b"console", b"tx"]), out);
+    assert_eq!(readback(&mut stepped, &[b"services", b"telemetry", b"statistics"]), stats);
     // Asking changed nothing the guest could see: the interface the
     // container declared at boot is there too.
     let interface = readback(&mut stepped, &[b"iso", b"self", b"interface"]);
@@ -299,8 +299,8 @@ int main(void) {
     }
     let snapshot = original.snapshot().expect("snapshot");
     let original_status = finish(&mut original);
-    let original_out = readback(&mut original, &[b"iso", b"console", b"stdout"]);
-    let original_stats = readback(&mut original, &[b"iso", b"log", b"statistics"]);
+    let original_out = readback(&mut original, &[b"iso", b"console", b"tx"]);
+    let original_stats = readback(&mut original, &[b"services", b"telemetry", b"statistics"]);
     let original_memory = original.snapshot().expect("snapshot").memory().to_vec();
     let original_description = original.ask("processes").expect("ask");
     assert_eq!(original_status, 0);
@@ -309,8 +309,8 @@ int main(void) {
     // The second leg, from the snapshot, asked nothing: byte for byte.
     let mut restored = original.restore(&snapshot).expect("restore");
     assert_eq!(finish(&mut restored), original_status);
-    assert_eq!(readback(&mut restored, &[b"iso", b"console", b"stdout"]), original_out);
-    assert_eq!(readback(&mut restored, &[b"iso", b"log", b"statistics"]), original_stats);
+    assert_eq!(readback(&mut restored, &[b"iso", b"console", b"tx"]), original_out);
+    assert_eq!(readback(&mut restored, &[b"services", b"telemetry", b"statistics"]), original_stats);
     let restored_memory = restored.snapshot().expect("snapshot").memory().to_vec();
     assert_eq!(restored_memory.len(), original_memory.len(), "memory sizes differ");
     let first_difference = original_memory.iter().zip(&restored_memory).position(|(a, b)| a != b);
@@ -330,8 +330,8 @@ int main(void) {
         }
     };
     assert_eq!(questioned_status, original_status);
-    assert_eq!(readback(&mut questioned, &[b"iso", b"console", b"stdout"]), original_out);
-    assert_eq!(readback(&mut questioned, &[b"iso", b"log", b"statistics"]), original_stats);
+    assert_eq!(readback(&mut questioned, &[b"iso", b"console", b"tx"]), original_out);
+    assert_eq!(readback(&mut questioned, &[b"services", b"telemetry", b"statistics"]), original_stats);
     assert_eq!(questioned.ask("processes").expect("ask"), original_description);
 
     // And from an exact stop: a container held on an instruction is

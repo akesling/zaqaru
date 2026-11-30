@@ -121,7 +121,7 @@ function hubrisGrowth(container) {
 /// What the container has logged since last asked: new timeline entries,
 /// trace lines, and exchanges across the boundary.
 function growth(container) {
-  const timelineText = text(container.readback(["iso", "log", "timeline"]) ?? new Uint8Array());
+  const timelineText = text(container.readback(["services", "telemetry", "timeline"]) ?? new Uint8Array());
   const traceText = text(container.readback(["iso", "log", "debug"]) ?? new Uint8Array());
   const timeline = parseTimeline(timelineText.slice(timelineSeen));
   const trace = traceText.slice(traceSeen).split("\n").filter(Boolean);
@@ -133,7 +133,9 @@ function growth(container) {
 }
 
 function console_(container, stream) {
-  return text(container.readback(["iso", "console", stream]) ?? new Uint8Array());
+  // The console's own names for the two streams (Isotope spec 09).
+  const leaf = { stdout: "tx", stderr: "err" }[stream];
+  return text(container.readback(["iso", "console", leaf]) ?? new Uint8Array());
 }
 
 /// The store's declaration of itself: the meta lens for what is readable,

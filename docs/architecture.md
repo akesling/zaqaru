@@ -184,11 +184,14 @@ error) and fills an eight-byte ret record. The host places the bytes it
 returns by calling the guest's `block_alloc`, into a bump arena that
 lives for one syscall.
 
-The paths a container uses: `/iso/console/{stdout,stderr}`,
-`/iso/log/{error,debug,statistics}`, `/iso/random/bytes/32`,
-`/iso/time/{realtime,monotonic}`, `/iso/shutdown/{requested,complete}`,
-`/iso/config/{trace,bytecode}`, and `/iso/net/...` for the edge. A
-capability is a mount: no `/iso/net`, no network; no `/iso/random`, no
+The paths a container uses are Isotope's where Isotope has one:
+`iso/console/{rx/{max},tx,err}`, `iso/log/{error,debug}`,
+`iso/random/bytes/32`, `iso/time/{now_unix_ns,monotonic}`,
+`iso/shutdown/{requested,complete}`, `iso/self/interface` and
+`iso/server/requests/pending`. Everything else is a grant, outside `iso/`:
+`config/{trace,bytecode}`, `services/telemetry/{statistics,timeline,progress}`,
+`services/usb`, and `iso/net/...` for the edge (still to move). A
+capability is a mount: no `iso/net`, no network; no `iso/random`, no
 entropy — and the kernel says so by name rather than inventing any.
 
 **Determinism and replay.** Every nondeterministic input enters as a

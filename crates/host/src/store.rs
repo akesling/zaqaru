@@ -47,8 +47,8 @@ pub struct Sink {
 /// Which of the host's own streams a sink echoes to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tee {
-    /// By the last segment of the path: `stdout` to stdout and everything
-    /// else to stderr, which keeps a container's own output separable from
+    /// By the last segment of the path: the console's `tx` to stdout and
+    /// everything else to stderr, which keeps a container's own output separable from
     /// its diagnostics by the same rule the guest used.
     ByStream,
     /// Everything to standard error, for a log that must not be confused
@@ -95,7 +95,7 @@ impl Sink {
         };
         let text = String::from_utf8_lossy(data);
         let to_stdout = tee == Tee::ByStream
-            && path.last().map(Vec::as_slice) == Some(b"stdout");
+            && path.last().map(Vec::as_slice) == Some(b"tx");
         match to_stdout {
             true => {
                 print!("{text}");
@@ -453,7 +453,7 @@ fn is_server_path(path: &[Vec<u8>]) -> bool {
 ///
 /// **Every answer, including a refusal.** A read of a path nothing is
 /// mounted at fails, and that failure is an answer the guest acts on — an
-/// unmounted `/iso/config/trace` is how a container learns it is not being
+/// unmounted `config/trace` is how a container learns it is not being
 /// traced. Recording only the successful ones shifts every later entry by
 /// one, and the replay then hands the guest its entropy seed where it asked
 /// for a configuration flag. Which is precisely what happened the first time
@@ -630,8 +630,8 @@ impl MountTable {
     }
 }
 
-/// The host's clock, answering `/iso/time/realtime_ns` and
-/// `/iso/time/monotonic_ns`.
+/// The host's clock, answering `/iso/time/now_unix_ns` and
+/// `/iso/time/monotonic`, in nanoseconds.
 ///
 /// Read on every access rather than sampled once, because that is what a
 /// clock is. The two paths are different clocks and not two spellings of
@@ -667,7 +667,7 @@ impl Store for Clock {
     fn read(&mut self, path: &[Vec<u8>]) -> Result<Option<Vec<u8>>, String> {
         let leaf = path.last().map(Vec::as_slice);
         let nanoseconds: i128 = match leaf {
-            Some(b"realtime_ns") => {
+            Some(b"now_unix_ns") => {
                 // Before 1970 is representable and the arithmetic says so,
                 // rather than the host's clock being assumed sane.
                 match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
@@ -675,7 +675,7 @@ impl Store for Clock {
                     Err(before) => -(before.duration().as_nanos() as i128),
                 }
             }
-            Some(b"monotonic_ns") => self.started.elapsed().as_nanos() as i128,
+            Some(b"monotonic") => self.started.elapsed().as_nanos() as i128,
             _ => return Ok(None),
         };
         Ok(Some(nanoseconds.to_string().into_bytes()))

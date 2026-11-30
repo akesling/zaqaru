@@ -115,8 +115,8 @@ export class Clock {
   }
   read(path) {
     const last = text(path[path.length - 1]);
-    if (last === "realtime_ns") return bytes(String(BigInt(Date.now()) * 1000000n));
-    if (last === "monotonic_ns") return bytes(String(BigInt(Math.round((performance.now() - this.started) * 1e6))));
+    if (last === "now_unix_ns") return bytes(String(BigInt(Date.now()) * 1000000n));
+    if (last === "monotonic") return bytes(String(BigInt(Math.round((performance.now() - this.started) * 1e6))));
     return null;
   }
   write(path) {
@@ -502,8 +502,11 @@ export class MountTable {
   isLogPath(path) {
     return path.length >= 2 && text(path[0]) === "iso" && text(path[1]) === "log";
   }
+  isTelemetryPath(path) {
+    return path.length >= 2 && text(path[0]) === "services" && text(path[1]) === "telemetry";
+  }
   note(op, path, data, error) {
-    if (!this.observed || this.isServerPath(path) || this.isLogPath(path)) return;
+    if (!this.observed || this.isServerPath(path) || this.isLogPath(path) || this.isTelemetryPath(path)) return;
     this.observed.push({ op, path: key(path), syscall: this.syscalls, bytes: data ? data.length : 0, text: data ? preview(data) : null, error: error ?? null });
   }
   resolve(path) {
@@ -543,10 +546,10 @@ export class MountTable {
     return answer;
   }
   write(path, data) {
-    if (path.length === 3 && this.isLogPath(path) && text(path[2]) === "timeline") this.syscalls++;
+    if (path.length === 3 && this.isTelemetryPath(path) && text(path[2]) === "timeline") this.syscalls++;
     // Where a run toward an instant has got to: for whoever waits on it,
     // not the container's own.
-    if (path.length === 2 && text(path[0]) === "zaqaru" && text(path[1]) === "progress") {
+    if (path.length === 3 && this.isTelemetryPath(path) && text(path[2]) === "progress") {
       const [board, instructions, retired] = text(data).split(" ").map(Number);
       this.progress?.({ board, instructions, retired });
       return { ok: [] };
@@ -626,6 +629,7 @@ export function standardMounts({ seed = 0x5a, echo = null, config = {}, edge = n
   const mounts = new MountTable();
   mounts.mount(["iso", "console"], new Sink(new Map(), echo));
   mounts.mount(["iso", "log"], new Sink());
+  mounts.mount(["services", "telemetry"], new Sink());
   mounts.mount(["iso", "self"], new Sink());
   const random = new Sink();
   const entropy = new Uint8Array(32);
@@ -637,8 +641,8 @@ export function standardMounts({ seed = 0x5a, echo = null, config = {}, edge = n
   mounts.mount(["iso", "time"], new Clock());
   mounts.mount(["iso", "shutdown"], new Shutdown());
   const settings = new Sink();
-  for (const [name, value] of Object.entries(config)) settings.place(["iso", "config", name], bytes(String(value)));
-  mounts.mount(["iso", "config"], settings);
+  for (const [name, value] of Object.entries(config)) settings.place(["config", name], bytes(String(value)));
+  mounts.mount(["config"], settings);
   mounts.serve();
   return mounts;
 }

@@ -80,17 +80,17 @@ impl Run {
             let mut config = host::store::Sink::new();
             if self.trace.is_some() {
                 config.place(
-                    &[b"iso".to_vec(), b"config".to_vec(), b"trace".to_vec()],
+                    &[b"config".to_vec(), b"trace".to_vec()],
                     b"1".to_vec(),
                 );
             }
             if no_bytecode {
                 config.place(
-                    &[b"iso".to_vec(), b"config".to_vec(), b"bytecode".to_vec()],
+                    &[b"config".to_vec(), b"bytecode".to_vec()],
                     b"0".to_vec(),
                 );
             }
-            table.mount(&[b"iso", b"config"], Box::new(config));
+            table.mount(&[b"config"], Box::new(config));
         }
         if let Some(to) = &self.record {
             table.record(to.clone(), !no_bytecode);
@@ -165,9 +165,10 @@ fn mounts(seed: Option<u8>) -> host::store::MountTable {
         Box::new(host::store::Sink::new().teed(host::store::Tee::Diagnostics)),
     );
     // Not teed: the cost summary is written once on the way out and is
-    // reported in a line of this program's own.
+    // reported in a line of this program's own, and the timeline is for a
+    // debugger rather than a reader.
     mounts.mount(
-        &[b"iso", b"log", b"statistics"],
+        &[b"services", b"telemetry"],
         Box::new(host::store::Sink::new()),
     );
     mounts.mount(&[b"iso", b"random"], Box::new(host::store::Sink::new()));
@@ -223,7 +224,7 @@ fn mounts(seed: Option<u8>) -> host::store::MountTable {
 /// *new* code rather than a loop, and the bytecode share how much of it the
 /// accelerator covered.
 fn report_cost(container: &mut host::Container, elapsed: f64) {
-    let text = read(container, &[b"iso", b"log", b"statistics"]);
+    let text = read(container, &[b"services", b"telemetry", b"statistics"]);
     let field = |name: &str| -> Option<u64> {
         text.lines()
             .find_map(|line| line.strip_prefix(name)?.trim().parse().ok())

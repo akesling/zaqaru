@@ -30,7 +30,7 @@ test("a host path chosen takes in the paths under it; text is matched in any cas
 
 test("paths are grouped up to the segment that names one of many", () => {
   assert.equal(pathGroup("iso/net/conn/7/data"), "iso/net/conn");
-  assert.equal(pathGroup("iso/time/monotonic_ns"), "iso/time/monotonic_ns");
+  assert.equal(pathGroup("iso/time/monotonic"), "iso/time/monotonic");
   assert.equal(pathGroup("services/usb/devices/3/endpoints"), "services/usb/devices");
 });
 

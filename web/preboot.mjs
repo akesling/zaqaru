@@ -111,7 +111,7 @@ const file = encode({
   length: memory.length,
   pages,
   refill: true,
-  mounts: mounts.save({ drop: ["iso/log"] }),
+  mounts: mounts.save({ drop: ["iso/log", "services/telemetry"] }),
 });
 // gzip, or brotli wrapped with the inflated length (see brotli.js): about
 // a fifth smaller, at the cost of the page inflating it itself.

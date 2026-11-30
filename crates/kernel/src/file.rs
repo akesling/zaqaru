@@ -135,6 +135,9 @@ fn is_device_node(inode: &Inode) -> bool {
 /// a gigabyte of zeros must not make the kernel ask its allocator for one.
 const DEVICE_CHUNK: usize = 4096;
 
+/// The most one read of the console asks the host for.
+const CONSOLE_READ_CAP: u64 = 65536;
+
 /// Linux's `XATTR_NAME_MAX`. A longer name is `ERANGE`, which is what the
 /// kernel answers rather than truncating it into a name that matches
 /// something else.
@@ -1043,17 +1046,33 @@ impl<S: Store, M: Machine> Kernel<'_, S, M> {
         Ok(slice.len() as u64)
     }
 
+    /// A read of the console: up to `count` bytes taken from the input
+    /// queue at `iso/console/rx/{count}`.
+    ///
+    /// The queue has no position, so `offset` means nothing here. An empty
+    /// answer is the end of input. An absent one is "nothing yet", which a
+    /// container cannot wait on — the console has no readiness the kernel
+    /// watches — and is answered as the end of input too, which is what
+    /// every host so far has meant by giving a container no input at all.
     fn read_console_input(&mut self, buffer: i64, count: u64, offset: u64) -> Result<u64, Errno> {
+        let _ = offset;
+        // A cap on one read, so the host is never asked to place more than
+        // the transfer arena holds.
+        let count = count.min(CONSOLE_READ_CAP);
+        let mut size = String::new();
+        crate::push_decimal(&mut size, count as i64);
+        let mut path: Vec<&[u8]> = paths::CONSOLE_INPUT.to_vec();
+        path.push(size.as_bytes());
         let mut bytes = Vec::new();
-        match self.store.read(paths::CONSOLE_STDIN, &mut bytes) {
+        match self.store.read(&path, &mut bytes) {
             crate::abi::StoreOutcome::Failed => return Err(Errno::Io),
             crate::abi::StoreOutcome::Absent => return Ok(0),
             crate::abi::StoreOutcome::Present => {}
         }
-        let length = bytes.len() as u64;
-        let from = offset.min(length);
-        let to = from.saturating_add(count).min(length);
-        let slice = &bytes[from as usize..to as usize];
+        // A host that answers more than was asked for has broken the
+        // queue's contract; what does not fit is dropped rather than
+        // written past the guest's buffer.
+        let slice = &bytes[..bytes.len().min(count as usize)];
         // SAFETY: bounds-checked against the guest's memory before writing.
         unsafe { self.memory_mut().write(buffer as u64, slice)? };
         Ok(slice.len() as u64)

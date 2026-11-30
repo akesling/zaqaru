@@ -18,21 +18,21 @@ fn a_mount_serves_its_whole_subtree() {
     mounts.mount(&[b"iso", b"console"], Box::new(Sink::new()));
 
     mounts
-        .write(&path(&[b"iso", b"console", b"stdout"]), b"out")
+        .write(&path(&[b"iso", b"console", b"tx"]), b"out")
         .expect("write");
     mounts
-        .write(&path(&[b"iso", b"console", b"stderr"]), b"err")
+        .write(&path(&[b"iso", b"console", b"err"]), b"err")
         .expect("write");
 
     assert_eq!(
         mounts
-            .read(&path(&[b"iso", b"console", b"stdout"]))
+            .read(&path(&[b"iso", b"console", b"tx"]))
             .expect("read"),
         Some(b"out".to_vec())
     );
     assert_eq!(
         mounts
-            .read(&path(&[b"iso", b"console", b"stderr"]))
+            .read(&path(&[b"iso", b"console", b"err"]))
             .expect("read"),
         Some(b"err".to_vec())
     );
@@ -56,7 +56,7 @@ fn the_longest_prefix_wins_regardless_of_order() {
         mounts.mount(second.0, second.1);
 
         mounts
-            .write(&path(&[b"iso", b"console", b"stdout"]), b"console")
+            .write(&path(&[b"iso", b"console", b"tx"]), b"console")
             .expect("write");
         mounts
             .write(&path(&[b"iso", b"time", b"now"]), b"general")
@@ -65,7 +65,7 @@ fn the_longest_prefix_wins_regardless_of_order() {
         // Each landed in its own store, so neither can see the other's bytes.
         assert_eq!(
             mounts
-                .read(&path(&[b"iso", b"console", b"stdout"]))
+                .read(&path(&[b"iso", b"console", b"tx"]))
                 .expect("read"),
             Some(b"console".to_vec())
         );
@@ -139,10 +139,10 @@ fn a_mount_lookup_uses_every_segment_it_was_given() {
 
     // `/iso/console` is a path in the *general* mount — the longest prefix
     // that matches it is `/iso`, because a mount's own path is not inside
-    // it. `/iso/console/stdout` is a path in the console mount. A lookup
+    // it. `/iso/console/tx` is a path in the console mount. A lookup
     // that dropped the last segment would read one for the other.
     mounts
-        .write(&path(&[b"iso", b"console", b"stdout"]), b"console")
+        .write(&path(&[b"iso", b"console", b"tx"]), b"console")
         .expect("write");
     mounts
         .write(&path(&[b"iso", b"console"]), b"general")
@@ -150,7 +150,7 @@ fn a_mount_lookup_uses_every_segment_it_was_given() {
 
     assert_eq!(
         mounts
-            .read(&path(&[b"iso", b"console", b"stdout"]))
+            .read(&path(&[b"iso", b"console", b"tx"]))
             .expect("read"),
         Some(b"console".to_vec()),
         "the deeper path reads its own bytes, not the prefix's"
