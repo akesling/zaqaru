@@ -1013,7 +1013,7 @@ function makeEdgePanel() {
   const element = document.createElement("section");
   element.className = "panel edge";
   element.id = "edge";
-  element.innerHTML = `<h2><span class="path">/iso/net</span> — this page, as the container's peer</h2>
+  element.innerHTML = `<h2><span class="path">/services/network</span> — this page, as the container's peer</h2>
     <form id="send-form">
       <label>port <input id="port" type="number" value="8080" style="width:6em"></label>
       <input id="request" type="text" value="GET / HTTP/1.0\\r\\n\\r\\n">

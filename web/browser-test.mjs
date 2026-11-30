@@ -359,7 +359,7 @@ try {
     check("the disassembly panel reads django's code", djangoDisassembly > 1, String(djangoDisassembly));
     const djangoExchanges = await evaluate("window.zaqaruDebug.exchanges");
     check("the request left exchanges with the host on the timeline", djangoExchanges > 5, String(djangoExchanges));
-    const rxRow = await evaluate(`Array.from(document.querySelectorAll(".event.exchange")).map((r) => r.textContent).find((t) => t.includes("/iso/net/conn/")) ?? ""`);
+    const rxRow = await evaluate(`Array.from(document.querySelectorAll(".event.exchange")).map((r) => r.textContent).find((t) => t.includes("/services/network/tcp/conns/")) ?? ""`);
     check("the request's bytes crossing the edge are on the timeline", /\/iso\/net\/conn\/\d+\/(rx|tx)/.test(rxRow), rxRow.slice(0, 120));
     const djangoNet = await evaluate(`document.querySelector('[data-pattern="net"] .body').textContent`);
     check("the net panel shows nginx listening on 80", /listening on 0\.0\.0\.0:80 /.test(djangoNet), djangoNet.slice(0, 200));

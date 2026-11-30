@@ -254,9 +254,11 @@ live run was actually given — which the recording goes on accumulating
 as the live run continues. "Play" advances the frontier, checkpointing on
 the way; the slider views anything behind it.
 
-**The edge.** `Edge` in `web/zaqaru.js` speaks the `/iso/net` protocol the
-wasmtime host speaks to real TCP — `listen`, `events`, `conn/{j}/rx/{room}`,
-`conn/{j}/tx`, `conn/{j}/ctl` — to requests made by the page. A request is
+**The edge.** `Edge` in `web/zaqaru.js` serves the part of
+`structfs.network` the wasmtime host serves from real TCP — `tcp/listen`,
+the `tcp/ready` lens, `tcp/listeners/{id}/accept`,
+`tcp/conns/{c}/rx/{max}`, `tcp/conns/{c}/tx`, and a null to close — to
+requests made by the page. A request is
 one connection whose whole request is already in; it resolves with
 everything the guest sent when the guest ends the connection, and the
 client's side stays open until then, as curl's would. It has to: nginx

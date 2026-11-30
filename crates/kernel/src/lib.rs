@@ -36,6 +36,7 @@ pub mod exec;
 pub mod fd;
 pub mod file;
 pub mod image;
+pub mod json;
 pub mod machine;
 pub mod memory;
 pub mod mmap;

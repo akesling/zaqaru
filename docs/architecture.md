@@ -153,9 +153,11 @@ signal.
 **Sockets.** A connection with both ends in the container is two rings
 crossed in the shared arena — `connect` to a loopback port is a queue
 push onto the listener — and never touches the host. A connection with
-one end outside is the *edge*: the host accepts real TCP and hands the
-kernel a stream of events and bytes through `/iso/net`, and from the
-first byte in it is indistinguishable from a loopback connection. There
+one end outside is the *edge*: the host accepts real TCP and hands it to
+the kernel through Isotope's network profile (`structfs.network`, spec
+15) granted at `services/network` — a readiness lens to see what has
+arrived, `accept`, and `rx`/`tx` per connection — and from the first byte
+in it is indistinguishable from a loopback connection. There
 is no TCP state machine and no packet anywhere. A port is published with
 `-p`; an unpublished listener is loopback-only, and the guest cannot
 tell.
@@ -190,8 +192,8 @@ The paths a container uses are Isotope's where Isotope has one:
 `iso/shutdown/{requested,complete}`, `iso/self/interface` and
 `iso/server/requests/pending`. Everything else is a grant, outside `iso/`:
 `config/{trace,bytecode}`, `services/telemetry/{statistics,timeline,progress}`,
-`services/usb`, and `iso/net/...` for the edge (still to move). A
-capability is a mount: no `iso/net`, no network; no `iso/random`, no
+`services/usb`, and `services/network` for the edge. A capability is a
+mount: no `services/network`, no network; no `iso/random`, no
 entropy — and the kernel says so by name rather than inventing any.
 
 **Determinism and replay.** Every nondeterministic input enters as a

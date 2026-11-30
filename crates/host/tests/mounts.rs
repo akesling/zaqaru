@@ -2,7 +2,7 @@
 //! the host, and what it touches when it does.
 //!
 //! Tested on its own because the capability model *is* this table. "No
-//! `/iso/net` mount means no network" is a claim about longest-prefix
+//! `services/network` mount means no network" is a claim about longest-prefix
 //! resolution and about what happens when nothing matches, and both are
 //! cheaper to falsify here than through an emulated syscall.
 
@@ -86,16 +86,16 @@ fn an_unmounted_path_is_refused_by_name() {
     mounts.mount(&[b"iso", b"console"], Box::new(Sink::new()));
 
     let refusal = mounts
-        .read(&path(&[b"iso", b"net", b"connect"]))
+        .read(&path(&[b"services", b"network", b"connect"]))
         .expect_err("an unmounted path must be refused");
     assert!(
-        refusal.contains("/iso/net/connect"),
+        refusal.contains("/services/network/connect"),
         "the refusal does not name the path: {refusal}"
     );
     let refusal = mounts
-        .write(&path(&[b"iso", b"net", b"connect"]), b"{}")
+        .write(&path(&[b"services", b"network", b"connect"]), b"{}")
         .expect_err("an unmounted path must be refused");
-    assert!(refusal.contains("/iso/net/connect"), "{refusal}");
+    assert!(refusal.contains("/services/network/connect"), "{refusal}");
 }
 
 /// A path is bytes, so a diagnostic must survive a segment that is not text
@@ -173,5 +173,5 @@ fn a_mount_table_knows_what_it_covers() {
     let mut mounts = MountTable::new();
     mounts.mount(&[b"iso", b"log"], Box::new(Sink::new()));
     assert!(mounts.resolves(&path(&[b"iso", b"log", b"error"])));
-    assert!(!mounts.resolves(&path(&[b"iso", b"net", b"connect"])));
+    assert!(!mounts.resolves(&path(&[b"services", b"network", b"connect"])));
 }

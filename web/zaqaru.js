@@ -340,24 +340,26 @@ export class Server {
   }
 }
 
-/// `/iso/net`, with the page as the only peer: the protocol the wasmtime
-/// host speaks to real TCP, spoken instead to requests made by JavaScript.
+/// `services/network`, with the page as the only peer: the part of
+/// Isotope's network profile (spec 15) the wasmtime host serves from real
+/// TCP, served instead to requests made by JavaScript.
 ///
-/// The guest registers a listener by writing its port to `listen`, and is
-/// told by the result path whether the port is published; it reads `events`
-/// (or `wait/{ms}`, which here cannot wait and answers what there is) for
-/// lines `open {conn} {port} {peer}`, `data {conn}`, `eof {conn}`; it pulls
-/// bytes with `conn/{j}/rx/{room}`, pushes them with `conn/{j}/tx`, and
-/// ends with `conn/{j}/ctl` holding `shutdown` or `close`. A request from
-/// the page is one connection whose whole request is already in; its
-/// promise resolves with everything the guest sent when the guest ends the
-/// connection. The client's side stays open until then, as a browser's or
-/// curl's would: nginx treats a client that half-closes while its request
-/// is being proxied as one that went away, and answers nothing. (A test
-/// may ask for the half-close with `halfClose`.) A request to a published
-/// port the guest has not listened on yet waits, as a client retrying a
-/// connection would, and connects the moment the guest registers the
-/// listener.
+/// The guest listens by writing `{"port": p}` to `tcp/listen`, which only a
+/// published port answers; it reads the readiness lens `tcp/ready` (or
+/// `tcp/ready/wait/{ms}`, which here cannot wait and answers what there
+/// is) for listeners with a connection pending and connections with bytes
+/// or an end to read; it accepts with `tcp/listeners/{id}/accept`, pulls
+/// bytes with `tcp/conns/{c}/rx/{max}`, pushes them with `tcp/conns/{c}/tx`,
+/// and ends with a null written to `tcp/conns/{c}/shutdown` or
+/// `tcp/conns/{c}`. A request from the page is one connection whose whole
+/// request is already in; its promise resolves with everything the guest
+/// sent when the guest ends the connection. The client's side stays open
+/// until then, as a browser's or curl's would: nginx treats a client that
+/// half-closes while its request is being proxied as one that went away,
+/// and answers nothing. (A test may ask for the half-close with
+/// `halfClose`.) A request to a published port the guest has not listened
+/// on yet waits, as a client retrying a connection would, and connects the
+/// moment the guest listens.
 ///
 /// Shared, not copied, by a snapshot: the edge is the world, and a
 /// container restored from a checkpoint replays the world's answers from
@@ -366,7 +368,7 @@ export class Edge {
   constructor(published = []) {
     this.published = new Set(published);
     this.listening = new Set();
-    this.events = [];
+    this.listeners = []; // by number: { port, pending: [connection ids] }
     this.connections = [];
     this.waiting = []; // requests to ports not yet listened on
     this.first = 0; // the id of connections[0]: ids continue across a save
@@ -374,7 +376,7 @@ export class Edge {
   publish(port) {
     this.published.add(port);
   }
-  /// Whether the guest has registered a listener on a published port.
+  /// Whether the guest has listened on a published port.
   reachable(port) {
     return this.listening.has(port);
   }
@@ -398,14 +400,8 @@ export class Edge {
   /// sent waits with it.
   open(port, { onData = () => {}, onClose = () => {} } = {}) {
     if (!this.published.has(port)) throw new Error(`port ${port} is not reachable`);
-    const connection = { id: null, incoming: new Uint8Array(0), outgoing: [], closed: false, ended: false, onData, onClose };
-    const start = () => {
-      connection.id = this.first + this.connections.length;
-      this.connections.push(connection);
-      this.events.push(`open ${connection.id} ${port} 127.0.0.1:${40000 + connection.id}`);
-      if (connection.incoming.length) this.events.push(`data ${connection.id}`);
-      if (connection.ended) this.events.push(`eof ${connection.id}`);
-    };
+    const connection = { id: null, incoming: new Uint8Array(0), outgoing: [], closed: false, ended: false, interested: true, onData, onClose };
+    const start = () => this.arrive(port, connection);
     if (this.listening.has(port)) start();
     else this.waiting.push({ port, start });
     return {
@@ -416,59 +412,90 @@ export class Edge {
         joined.set(connection.incoming);
         joined.set(data, connection.incoming.length);
         connection.incoming = joined;
-        if (connection.id !== null) this.events.push(`data ${connection.id}`);
       },
       close: () => {
-        if (connection.closed || connection.ended) return;
         connection.ended = true;
-        if (connection.id !== null) this.events.push(`eof ${connection.id}`);
       },
     };
   }
   connect(port, request, resolve, halfClose) {
-    const id = this.first + this.connections.length;
-    this.connections.push({ incoming: request.slice(), outgoing: [], resolve, closed: false });
-    this.events.push(`open ${id} ${port} 127.0.0.1:${40000 + id}`, `data ${id}`);
-    if (halfClose) this.events.push(`eof ${id}`);
+    this.arrive(port, { incoming: request.slice(), outgoing: [], resolve, closed: false, ended: halfClose, interested: true });
   }
-  drain() {
-    if (!this.events.length) return null;
-    const batch = this.events.join("\n") + "\n";
-    this.events = [];
-    return bytes(batch);
+  /// A connection reaches the listener on `port`, to be accepted.
+  arrive(port, connection) {
+    connection.id = this.first + this.connections.length;
+    this.connections.push(connection);
+    this.listeners.find((listener) => listener.port === port).pending.push(connection.id);
+  }
+  connection(id) {
+    return this.connections[Number(id) - this.first];
+  }
+  /// The readiness lens, as JSON text.
+  ready() {
+    const listeners = {};
+    this.listeners.forEach((listener, id) => {
+      if (listener.pending.length) listeners[id] = { pending: listener.pending.length, state: "listening" };
+    });
+    const conns = {};
+    this.connections.forEach((connection, index) => {
+      if (connection.closed || !connection.interested) return;
+      if (!connection.incoming.length && !connection.ended) return;
+      conns[this.first + index] = { readable: connection.incoming.length, room: 1 << 20, state: connection.ended ? "eof" : "open" };
+    });
+    return bytes(JSON.stringify({ conns, listeners }));
   }
   read(path) {
-    const [, , what, which, leaf, room] = path.map((s) => text(s));
-    if (what === "events" || what === "wait") return this.drain();
-    if (what === "conn" && leaf === "rx") {
-      const connection = this.connections[Number(which) - this.first];
-      if (!connection) return null;
-      const taken = Math.min(Number(room) || 0, connection.incoming.length);
-      const given = connection.incoming.slice(0, taken);
-      connection.incoming = connection.incoming.slice(taken);
-      return given;
+    const words = path.slice(2).map((s) => text(s));
+    const [protocol, what, which, leaf, max] = words;
+    if (protocol !== "tcp") return null;
+    if (what === "ready") return this.ready();
+    if (what === "listeners") {
+      const listener = this.listeners[Number(which)];
+      if (!listener) throw "no such listener";
+      if (leaf === "local") return bytes(`0.0.0.0:${listener.port}`);
+      if (leaf === "accept") {
+        const id = listener.pending.shift();
+        return id === undefined ? null : bytes(JSON.stringify({ path: `services/network/tcp/conns/${id}` }));
+      }
+      return null;
+    }
+    if (what === "conns") {
+      const connection = this.connection(which);
+      if (!connection) throw "a connection that is not open";
+      if (leaf === "remote") return bytes(`127.0.0.1:${40000 + Number(which)}`);
+      if (leaf === "rx") {
+        if (!connection.incoming.length && !connection.ended) return null;
+        const taken = Math.min(Number(max) || 0, connection.incoming.length);
+        const given = connection.incoming.slice(0, taken);
+        connection.incoming = connection.incoming.slice(taken);
+        return given;
+      }
     }
     return null;
   }
   write(path, data) {
-    const [, , what, which, leaf] = path.map((s) => text(s));
-    if (what === "listen") {
-      const port = Number(text(data).trim());
-      const published = this.published.has(port);
-      if (published) {
-        this.listening.add(port);
-        const arrived = this.waiting.filter((w) => w.port === port);
-        this.waiting = this.waiting.filter((w) => w.port !== port);
-        for (const waiting of arrived) {
-          if (waiting.start) waiting.start();
-          else this.connect(port, waiting.request, waiting.resolve, waiting.halfClose);
-        }
+    const [protocol, what, which, leaf] = path.slice(2).map((s) => text(s));
+    if (protocol === "tcp" && what === "listen") {
+      const port = Number(JSON.parse(text(data)).port);
+      if (!this.published.has(port)) throw `port ${port} is not published`;
+      if (this.listening.has(port)) throw `port ${port} is already listened on`;
+      this.listening.add(port);
+      this.listeners.push({ port, pending: [] });
+      const arrived = this.waiting.filter((w) => w.port === port);
+      this.waiting = this.waiting.filter((w) => w.port !== port);
+      for (const waiting of arrived) {
+        if (waiting.start) waiting.start();
+        else this.connect(port, waiting.request, waiting.resolve, waiting.halfClose);
       }
-      return segmentsOf(["iso", "net", published ? "listener" : "loopback", String(port)]);
+      return segmentsOf(["services", "network", "tcp", "listeners", String(this.listeners.length - 1)]);
     }
-    if (what === "conn") {
-      const connection = this.connections[Number(which) - this.first];
-      if (!connection) throw "a connection that is not open";
+    if (protocol === "tcp" && what === "conns") {
+      const connection = this.connection(which);
+      if (!connection) {
+        // A close of a connection already gone is nothing.
+        if (leaf === undefined) return path;
+        throw "a connection that is not open";
+      }
       if (leaf === "tx") {
         const copy = data.slice();
         if (connection.onData) {
@@ -476,8 +503,9 @@ export class Edge {
           queueMicrotask(() => receive(copy));
         }
         else connection.outgoing.push(copy);
-      }
-      else if (leaf === "ctl") {
+      } else if (leaf === "interest") {
+        connection.interested = text(data) !== "none";
+      } else if (leaf === "shutdown" || leaf === undefined) {
         if (!connection.closed) {
           connection.closed = true;
           if (connection.onClose) {
@@ -497,7 +525,7 @@ export class Edge {
           }
           connection.resolve(response);
         }
-      } else throw "a connection operation with no name";
+      } else throw "nothing at that path of a connection";
       return path;
     }
     throw `${key(path)} is not writable`;
@@ -507,20 +535,24 @@ export class Edge {
     // browser peers (especially a notebook's still-open WebSocket).
     const replay = new Edge([...this.published]);
     replay.load(this.save());
-    replay.write = (path, data) => text(path[2]) === "conn"
+    replay.write = (path, data) => text(path[3] ?? new Uint8Array()) === "conns"
       ? path : Edge.prototype.write.call(replay, path, data);
     return replay;
   }
-  /// What the guest knows of the edge: which ports it listens on, and how
-  /// many connections it has been handed. Open connections are not saved —
-  /// a container is written to a file when it is quiet.
+  /// What the guest knows of the edge: which ports it listens on — in the
+  /// order it listened, which is the listeners' numbering — and how many
+  /// connections it has been handed. Open connections are not saved — a
+  /// container is written to a file when it is quiet.
   save() {
-    return { kind: "edge", published: [...this.published], listening: [...this.listening], next: this.first + this.connections.length };
+    return { kind: "edge", published: [...this.published], listening: this.listeners.map((listener) => listener.port), next: this.first + this.connections.length };
   }
   /// Applies a saved edge's guest-visible state to this one.
   load(saved) {
     for (const port of saved.published) this.published.add(port);
-    for (const port of saved.listening) this.listening.add(port);
+    for (const port of saved.listening) {
+      this.listening.add(port);
+      this.listeners.push({ port, pending: [] });
+    }
     this.first = saved.next;
     return this;
   }
@@ -761,7 +793,7 @@ export function standardMounts({ seed = 0x5a, echo = null, config = {}, edge = n
   if (seed === null) crypto.getRandomValues(entropy);
   else entropy.fill(seed);
   random.place(["iso", "random", "bytes", "32"], entropy);
-  if (edge) mounts.mount(["iso", "net"], edge);
+  if (edge) mounts.mount(["services", "network"], edge);
   mounts.mount(["iso", "random"], random);
   mounts.mount(["iso", "time"], new Clock());
   mounts.mount(["iso", "shutdown"], new Shutdown());

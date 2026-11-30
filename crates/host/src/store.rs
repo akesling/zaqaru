@@ -3,7 +3,7 @@
 //! The host's whole job on the data side is to decide, once at boot, what
 //! each `/iso` subtree is backed by. Nothing decides that again per
 //! operation, which is what makes capability control configuration rather
-//! than code: a container with no `/iso/net` mount has no network, and the
+//! than code: a container with no `services/network` mount has no network, and the
 //! refusal is a missing mount, not a check somewhere in a hot path.
 
 /// A store: bytes at paths, and no semantics beyond that.
@@ -665,6 +665,19 @@ impl Clock {
 
 impl Store for Clock {
     fn read(&mut self, path: &[Vec<u8>]) -> Result<Option<Vec<u8>>, String> {
+        // `after/{ms}`: answers once that long has passed, as Isotope's
+        // POSIX closure has it — the sleep a kernel falls back to when
+        // nothing else can wait for it.
+        if let [.., after, span] = path
+            && after == b"after"
+        {
+            let milliseconds = std::str::from_utf8(span)
+                .ok()
+                .and_then(|span| span.parse::<u64>().ok())
+                .ok_or_else(|| String::from("time/after: bad duration"))?;
+            std::thread::sleep(std::time::Duration::from_millis(milliseconds));
+            return Ok(Some(Vec::new()));
+        }
         let leaf = path.last().map(Vec::as_slice);
         let nanoseconds: i128 = match leaf {
             Some(b"now_unix_ns") => {

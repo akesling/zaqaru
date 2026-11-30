@@ -206,7 +206,7 @@ function replayMounts() {
 }
 
 // 7. The edge: a server inside the container, and this process as its
-//    client through /iso/net.
+//    client through services/network.
 if (serverPath) {
   const server = await WebAssembly.compile(readFileSync(serverPath));
   const edge = new Edge([8080]);

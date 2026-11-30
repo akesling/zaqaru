@@ -55,7 +55,7 @@ impl Run {
                 eprintln!("listening on host port {host} for guest port {guest}");
             }
             table.mount(
-                &[b"iso", b"net"],
+                &[b"services", b"network"],
                 Box::new(host::net::NetStore::new(self.ports.clone())),
             );
         }

@@ -321,3 +321,126 @@ it exists, this is a minor ask, not a blocker.
 answer is rendered by Rust's `Display` on one host and JS's `String` on
 the other (`1e21` vs `1000000000000000000000`). Nothing the kernel serves
 contains a float today.
+
+## Stage 4: the network as `services/network`
+
+**What changed.** The edge used zaqaru's own protocol at `iso/net`:
+
+- `listen <port>`;
+- an `events` stream of lines (`open c port peer`, `data c`, `eof c`);
+- `wait/{ms}`;
+- `conn/{c}/rx/{room}`, `conn/{c}/tx`;
+- `conn/{c}/ctl` with `shutdown` or `close`.
+
+It is now the inbound-TCP part of spec 15's `structfs.network`, granted
+at `services/network`:
+
+- `tcp/listen` with `{"port": p}`;
+- the readiness lens `tcp/ready`;
+- `tcp/listeners/{id}/local` and `/accept`, which answers a Reference
+  `{"path": ".../tcp/conns/{c}"}`;
+- `tcp/conns/{c}/remote`, `/rx/{max}`, `/tx` and `/interest`;
+- a null written to `tcp/conns/{c}/shutdown` to half-close, or to
+  `tcp/conns/{c}` to close.
+
+The kernel's edge pump (`crates/kernel/src/socket.rs`) was rewritten to
+match, with a small JSON reader (`crates/kernel/src/json.rs`) for the
+lens. Both hosts' edge stores (`crates/host/src/net.rs`, `Edge` in
+`web/zaqaru.js`) serve the same subset, from real TCP and from the page
+respectively. The page-facing `Edge` API (`open`, `request`, `reachable`,
+save/load) didn't change, so `web/virtual-*.mjs` and the worker didn't
+either.
+
+**Tests.** Rust suite passes, including both real-TCP container tests (a
+published port, and a half-close reaching the host). JS smoke test 81/81,
+including its edge server. Page unit tests 94/94.
+`web/test-virtual-network.mjs` (which drove the old paths directly and
+isn't in `just test`) is ported and passes 9/9.
+
+**[featherweight] It serves TCP.** The fixture's C server (listen on
+8080, answer one connection with `pong`, exit), baked and run as a Block
+granted `$net`:
+
+```
+{"assembly":"z","imports":{"net":"structfs.network"},
+ "blocks":{"server":{"artifact":"server.wasm","stdio":"host"}},
+ "public":"server","wiring":["server:/services/network -> $net"]}
+
+$ fw --memory-limit 1G -p 18080:8080 run net.json
+listening on 8080
+read 5: ping
+```
+
+A Python client on the host connected to 18080, sent `ping`, got `pong`,
+and `fw` exited 0. Every operation in the session log is one we expected:
+listen, the lens, `local`, `accept`, `remote`, `rx`, `tx`, `interest`,
+close.
+
+**[featherweight] An unknown path under a profile is answered absent,
+not refused.** `tcp/ready/wait/{ms}` (our extension, below) isn't in
+spec 15, and `structfs-net` answers it **absent** rather than
+`not_found`. The kernel took absent as "nothing ready yet", never read
+the lens, and spun: 454,833 wait reads in the first run, and the
+connection never accepted. It's the same shape as `iso/net` in stage 2. A
+store that answers absent for a path it doesn't serve makes "nothing yet"
+and "no such thing" indistinguishable, and every consuming or polling
+read becomes a potential busy loop. The kernel now treats any answer
+other than *present* to the timed wait as "unsupported". Our hosts always
+answer it present, with `{}` when there's nothing. But the robust fix is
+upstream: answer `not_found` for paths outside a profile's templates.
+
+**[featherweight] There is no readiness wait with a deadline.**
+`tcp/ready/wait` parks until something is listed, with no bound. The
+kernel always has a bound: a timer to fire, a shutdown to notice, a board
+to step. The spec's answer is to arm a watch on `tcp/ready/wait` and one
+on `iso/time/after/{ms}`, then park on the mailbox (`iso/server/requests`).
+But watches are refused under `Determinism::Simulation`, and the mailbox
+is where the kernel's debugger requests arrive, so it would have to tell
+events from requests in the same queue. What we did instead:
+
+- zaqaru's hosts serve `tcp/ready/wait/{ms}`;
+- against a network without it, the kernel sleeps on
+  `iso/time/after/{min(ms, 20)}` and then looks at `tcp/ready`, so a
+  wakeup can be up to 20 ms late.
+
+Under `fw` that's 9 sleeps and 11 lens reads for the whole ping/pong run,
+which is fine. A real deadline on readiness (`tcp/ready/wait/{ms}`, or a
+`deadline` on the read) would remove both the extension and the latency.
+This belongs in the asks doc.
+
+**[featherweight] The lens is level-triggered, so the kernel has to say
+`interest`.** A connection is listed as long as it has something to read,
+*including* its end of file. Once the kernel has read EOF, or while the
+guest's ring is full, or while a connection waits for a guest listener,
+the kernel writes `interest: "none"` so the lens stops listing it, and
+`"read"` again when it can take more. Without that, a wait returns at once
+forever. The spec says this ("a Block that cannot act on one … writes its
+`interest`"), and it works, but it's easy to miss: a level-triggered lens
+plus EOF is a busy loop by default.
+
+**[featherweight] `tx` is all-or-nothing, so the kernel peeks.**
+`structfs-net` takes a whole chunk or refuses it, with room bounded at
+64 KiB per direction. The old host took everything. The kernel now peeks
+at its ring, offers the bytes, and takes them out only once they're
+accepted, so a full send buffer leaves them where the guest's own
+backpressure can see them. **Known gap:** a guest that closes a
+connection with more queued than the network has room for loses the
+excess. The old host never refused, so this couldn't happen before.
+Draining before the close needs the kernel to defer the close until the
+ring empties, which it can't do without a deadline-bounded wait (see
+above).
+
+**[featherweight] Learning the listener's number without the write's
+answer.** `tcp/listen` answers its number (`tcp/listeners/{id}`) in the
+write's result path, but zaqaru's tape records reads, not write answers.
+So the kernel ignores it, and learns each listener's number from the lens
+the first time it has a connection pending, reading
+`tcp/listeners/{id}/local` once for its port. featherweight's transcripts
+*do* record write answers (`["wrote", "…"]`), which is one more reason to
+move to them (ask 6).
+
+**[zaqaru] Local demo state doesn't survive the branch.** Saved
+snapshots (`web/preboot.mjs`) and tapes hold the old paths, and a replay
+diverges at the first renamed read, loudly, as designed. Nothing like
+that is committed; the demos rebuild them. But anyone with a locally
+built demo has to rebuild it.

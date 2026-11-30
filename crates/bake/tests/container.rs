@@ -792,7 +792,7 @@ int main(void) {
     // nothing to measure it against is refused rather than ignored.
     mounts.mount(&[b"iso", b"time"], Box::new(host::store::Clock::new()));
     mounts.mount(
-        &[b"iso", b"net"],
+        &[b"services", b"network"],
         Box::new(host::net::NetStore::new(vec![(host_port, GUEST_PORT)])),
     );
     let (status, printed) = boot(&module, mounts);
@@ -904,7 +904,7 @@ int main(void) {
     let mut mounts = support::mounts_seeded(&[0x33; 32]);
     mounts.mount(&[b"iso", b"time"], Box::new(host::store::Clock::new()));
     mounts.mount(
-        &[b"iso", b"net"],
+        &[b"services", b"network"],
         Box::new(host::net::NetStore::new(vec![(host_port, 8080)])),
     );
     let (status, printed) = boot(&module, mounts);

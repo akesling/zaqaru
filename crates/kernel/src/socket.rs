@@ -285,6 +285,20 @@ pub struct Sockets {
     /// away; dropping a connection that lands in the gap leaves the host
     /// waiting on it for ever.
     held_edges: Vec<HeldEdge>,
+    /// The host's listeners, by the number the network gave each, with the
+    /// port each listens on — learned by reading the listener's node the
+    /// first time it has a connection to accept, so the number never has to
+    /// be taken from a write's answer (which a tape does not keep).
+    host_listeners: Vec<(u32, u16)>,
+    /// Edge connections the network has been told to stop listing as
+    /// readable (`interest` `none`): one whose input is over, one whose
+    /// ring is full, and one held for a listener. The readiness lens is
+    /// level-triggered, and a connection it keeps listing that the kernel
+    /// cannot act on is a wait that never waits.
+    quiet: Vec<u32>,
+    /// The network did not answer a wait with a deadline
+    /// (`tcp/ready/wait/{ms}`), so waits sleep on the clock instead.
+    no_timed_wait: bool,
 }
 
 /// An edge connection waiting for a listener: see [`Sockets::held_edges`].
@@ -293,8 +307,6 @@ struct HeldEdge {
     conn: u32,
     port: u16,
     peer: Address,
-    /// The host has already said it will send nothing more.
-    ended: bool,
 }
 
 impl Sockets {
@@ -844,16 +856,30 @@ pub(crate) fn detach_endpoint(rings: &mut crate::ring::Rings, retired: Option<En
     }
 }
 
-/// `/iso/net/conn/{j}/{leaf}`, built once so that the pump and the close
-/// path cannot disagree about where a connection lives.
-fn edge_path(conn: u32, leaf: &[u8]) -> Vec<Vec<u8>> {
-    vec![
-        b"iso".to_vec(),
-        b"net".to_vec(),
-        b"conn".to_vec(),
-        conn.to_string().into_bytes(),
-        leaf.to_vec(),
-    ]
+/// `services/network/tcp/conns/{c}/{leaf…}`, built once so that the pump
+/// and the close path cannot disagree about where a connection lives.
+fn edge_path(conn: u32, leaf: &[&[u8]]) -> Vec<Vec<u8>> {
+    network_path(&[b"tcp", b"conns", conn.to_string().as_bytes()], leaf)
+}
+
+/// A path beneath the network grant.
+fn network_path(parts: &[&[u8]], more: &[&[u8]]) -> Vec<Vec<u8>> {
+    crate::paths::NETWORK
+        .iter()
+        .chain(parts)
+        .chain(more)
+        .map(|part| part.to_vec())
+        .collect()
+}
+
+fn borrowed(path: &[Vec<u8>]) -> Vec<&[u8]> {
+    path.iter().map(|held| held.as_slice()).collect()
+}
+
+/// The number a network path names last: `…/tcp/conns/7` is 7. How a
+/// Reference to an accepted connection is read, whatever it is rooted at.
+fn last_number(path: &str) -> Option<u32> {
+    path.trim_end_matches('/').rsplit('/').next()?.parse().ok()
 }
 
 /// What a descriptor reaches when a transfer asks for its socket's ring.
@@ -1804,64 +1830,181 @@ impl<S: crate::abi::Store, M: crate::machine::Machine> crate::syscall::Kernel<'_
 }
 
 impl<S: crate::abi::Store, M: crate::machine::Machine> crate::syscall::Kernel<'_, S, M> {
-    /// Tells the host a listener exists, and records whether it answered.
+    /// Tells the network a listener exists.
     ///
-    /// A mapped port opens a real host socket and the guest becomes
-    /// reachable from outside; an unmapped one is loopback-only. **Neither
-    /// is an error and the guest cannot tell**, which is exactly what
-    /// `docker` without `-p` does — and a container with no `/iso/net` mount
-    /// at all simply has no edge, which is the whole of the capability
-    /// model.
-    /// Nothing is read back, and that is not a shortcut. Whether the port
-    /// was mapped changes nothing this kernel does: an unmapped one simply
-    /// never produces an event, so the listener is loopback-only by having
-    /// nothing arrive on it. A guest that could tell the difference would be
-    /// a guest that can see its own port mapping, which `docker` does not
-    /// give it either.
+    /// A granted network listens on the host's port and the guest becomes
+    /// reachable from outside — or does not, when the host's policy keeps
+    /// the port to itself; a container with no network granted is
+    /// loopback-only. **None of these is an error and the guest cannot
+    /// tell**, which is exactly what `docker` without `-p` does, and the
+    /// whole of the capability model.
+    ///
+    /// Nothing is read back, and that is not a shortcut. The listener's
+    /// number comes back in the write's answer, which a tape does not keep;
+    /// the kernel learns it instead from the readiness lens, the first time
+    /// the listener has a connection to accept (see [`Self::pump`]). A
+    /// second listen on a port the host already listens on is refused, and
+    /// that is fine too: the host's listener outlives the guest's — the
+    /// host has no way to hear a guest close one — so the first still
+    /// stands.
     pub(crate) fn register_listener(&mut self, port: u16) {
-        let _ = self
-            .store
-            .write(crate::paths::NET_LISTEN, port.to_string().as_bytes());
+        let mut request = String::from("{\"port\":");
+        crate::push_decimal(&mut request, i64::from(port));
+        request.push('}');
+        let _ = self.store.write(crate::paths::NETWORK_LISTEN, request.as_bytes());
     }
 
-    /// Moves bytes across the edge, in both directions, and turns the host's
-    /// events into arena state.
+    /// Moves bytes across the edge, in both directions, and turns what the
+    /// network reports into arena state.
     ///
     /// **Kernel state only.** Rings, the socket arena, the store — never any
     /// process's memory — which is what lets this run on any turn without
     /// breaking the rule the whole process table is built on. It runs at two
     /// points that are a pure function of execution: when a process has used
     /// a whole slice, and when nothing in the container can run.
+    ///
+    /// What there is to do comes from the network's readiness lens
+    /// (`tcp/ready`, spec 15): one read that lists every listener with a
+    /// connection to accept and every connection with something to read —
+    /// bytes, or the end of them.
     pub fn pump(&mut self, waiting: Option<u64>) -> bool {
         // Out first, so a response written just before the container went
         // idle is on its way before anything waits — and on its own, every
         // quantum, from the run loop.
         let mut moved = self.flush_edges();
-        // Then in. A wait is the same read with a deadline on it, which is
-        // the one store read allowed to take time.
-        let mut batch = Vec::new();
+        // Then in. A wait is the one store read allowed to take time.
+        let mut lens = Vec::new();
         let present = match waiting {
-            Some(milliseconds) => {
-                let path: Vec<Vec<u8>> = vec![
-                    b"iso".to_vec(),
-                    b"net".to_vec(),
-                    b"wait".to_vec(),
-                    milliseconds.to_string().into_bytes(),
-                ];
-                let borrowed: Vec<&[u8]> = path.iter().map(|held| held.as_slice()).collect();
-                self.store.read(&borrowed, &mut batch)
-            }
-            None => self.store.read(crate::paths::NET_EVENTS, &mut batch),
+            Some(milliseconds) => self.wait_ready(milliseconds, &mut lens),
+            None => self.store.read(crate::paths::NETWORK_READY, &mut lens),
         };
         if present != crate::abi::StoreOutcome::Present {
             return moved;
         }
-        for line in batch.split(|byte| *byte == b'\n') {
-            if self.handle_event(line) {
+        let Some(lens) = crate::json::parse(&lens) else {
+            return moved;
+        };
+        for (id, listener) in lens.get("listeners").map(crate::json::Value::entries).unwrap_or(&[]) {
+            let pending = listener.get("pending").and_then(crate::json::Value::integer).unwrap_or(0);
+            if let (true, Ok(id)) = (pending > 0, id.parse::<u32>())
+                && self.accept_from(id)
+            {
+                moved = true;
+            }
+        }
+        for (conn, _) in lens.get("conns").map(crate::json::Value::entries).unwrap_or(&[]) {
+            let Ok(conn) = conn.parse::<u32>() else {
+                continue;
+            };
+            if self.take_edge(conn) {
                 moved = true;
             }
         }
         moved
+    }
+
+    /// Waits for the readiness lens to list something, for at most
+    /// `milliseconds`.
+    ///
+    /// `tcp/ready/wait` parks with no deadline, and the kernel always has
+    /// one: a shutdown to notice, a timer to fire. So it asks for
+    /// `tcp/ready/wait/{ms}`, which zaqaru's hosts answer — always, with the
+    /// lens, empty or not. A network that does not is asked once: it
+    /// refuses the path, or (featherweight's does) answers it absent, and
+    /// from then on a wait is a short sleep on the clock
+    /// (`iso/time/after/{ms}`) and a look at the lens — late by up to the
+    /// sleep, never early.
+    fn wait_ready(&mut self, milliseconds: u64, lens: &mut Vec<u8>) -> crate::abi::StoreOutcome {
+        /// The longest a wait sleeps between looks, without a timed wait.
+        const GLANCE: u64 = 20;
+        if !self.sockets.borrow().no_timed_wait {
+            let path = network_path(&[b"tcp", b"ready", b"wait"], &[milliseconds.to_string().as_bytes()]);
+            if self.store.read(&borrowed(&path), lens) == crate::abi::StoreOutcome::Present {
+                return crate::abi::StoreOutcome::Present;
+            }
+            self.sockets.borrow_mut().no_timed_wait = true;
+            lens.clear();
+        }
+        let mut sleep = Vec::new();
+        let span = milliseconds.clamp(1, GLANCE).to_string();
+        let after = [b"iso".as_slice(), b"time", b"after", span.as_bytes()];
+        let _ = self.store.read(&after, &mut sleep);
+        self.store.read(crate::paths::NETWORK_READY, lens)
+    }
+
+    /// Accepts what a host listener has waiting, answering whether any of
+    /// it reached a guest listener.
+    fn accept_from(&mut self, listener: u32) -> bool {
+        let Some(port) = self.host_listener_port(listener) else {
+            return false;
+        };
+        let accept = network_path(&[b"tcp", b"listeners", listener.to_string().as_bytes()], &[b"accept"]);
+        let mut moved = false;
+        loop {
+            let mut reference = Vec::new();
+            if self.store.read(&borrowed(&accept), &mut reference) != crate::abi::StoreOutcome::Present {
+                return moved;
+            }
+            // A Reference: `{"path": "…/tcp/conns/7"}`.
+            let Some(conn) = crate::json::parse(&reference)
+                .and_then(|reference| reference.get("path")?.text().and_then(last_number))
+            else {
+                return moved;
+            };
+            // Who connected, which `accept4` and `getpeername` answer with —
+            // and which nginx writes into its access log, so a container
+            // whose log says `unix:` for every request is one that dropped
+            // this on the floor.
+            let mut remote = Vec::new();
+            let _ = self.store.read(&borrowed(&edge_path(conn, &[b"remote"])), &mut remote);
+            let peer = peer_address(&remote).unwrap_or_default();
+            if self.accept_edge(conn, port, peer.clone()) {
+                self.take_edge(conn);
+                moved = true;
+                continue;
+            }
+            // Nothing listens on the port in the guest just now. The
+            // network keeps the bytes until they are asked for; it is told
+            // to stop listing the connection until then.
+            self.sockets.borrow_mut().held_edges.push(HeldEdge { conn, port, peer });
+            self.quieten(conn, true);
+        }
+    }
+
+    /// The guest port a host listener stands for, read from its node the
+    /// first time and remembered.
+    fn host_listener_port(&mut self, listener: u32) -> Option<u16> {
+        if let Some((_, port)) = self.sockets.borrow().host_listeners.iter().find(|(id, _)| *id == listener) {
+            return Some(*port);
+        }
+        let local = network_path(&[b"tcp", b"listeners", listener.to_string().as_bytes()], &[b"local"]);
+        let mut address = Vec::new();
+        if self.store.read(&borrowed(&local), &mut address) != crate::abi::StoreOutcome::Present {
+            return None;
+        }
+        let text = core::str::from_utf8(&address).ok()?;
+        let port: u16 = text.trim().rsplit_once(':')?.1.parse().ok()?;
+        self.sockets.borrow_mut().host_listeners.push((listener, port));
+        Some(port)
+    }
+
+    /// Tells the network to stop listing a connection as readable, or to
+    /// start again: its `interest`, `none` or `read`. Said only when it
+    /// changes.
+    fn quieten(&mut self, conn: u32, quiet: bool) {
+        {
+            let mut sockets = self.sockets.borrow_mut();
+            let held = sockets.quiet.iter().position(|held| *held == conn);
+            match (quiet, held) {
+                (true, None) => sockets.quiet.push(conn),
+                (false, Some(at)) => {
+                    sockets.quiet.swap_remove(at);
+                }
+                _ => return,
+            }
+        }
+        let interest = if quiet { b"\"none\"".as_slice() } else { b"\"read\"" };
+        let _ = self.store.write(&borrowed(&edge_path(conn, &[b"interest"])), interest);
     }
 
     /// Sends whatever the guest has written and the host has not yet been
@@ -1885,7 +2028,7 @@ impl<S: crate::abi::Store, M: crate::machine::Machine> crate::syscall::Kernel<'_
         let mut moved = false;
         for &(id, conn) in &edges {
             let more = self.sockets.borrow().get(id).is_some_and(|socket| socket.edge_more);
-            if more && self.drain_edge(conn) {
+            if more && self.take_edge(conn) {
                 moved = true;
             }
         }
@@ -1898,21 +2041,37 @@ impl<S: crate::abi::Store, M: crate::machine::Machine> crate::syscall::Kernel<'_
             else {
                 continue;
             };
-            let queued = self.rings.borrow().queued(ring);
-            if queued == 0 {
-                continue;
+            if self.send_edge(conn, ring) {
+                moved = true;
             }
-            let mut bytes = vec![0u8; queued];
-            self.rings.borrow_mut().take(ring, &mut bytes);
-            let path = edge_path(conn, b"tx");
-            let borrowed: Vec<&[u8]> = path.iter().map(|held| held.as_slice()).collect();
-            self.store.write(&borrowed, &bytes);
-            moved = true;
         }
         moved
     }
 
-    /// Tells the host an edge connection is over, having first sent
+    /// Gives the network what the guest has queued for a connection,
+    /// answering whether any of it went.
+    ///
+    /// The network takes a whole chunk or none of it (`tx`, spec 15), and a
+    /// chunk refused for want of room has to still be there to send later.
+    /// So the bytes are looked at, offered, and taken from the ring only
+    /// once they are accepted — a full send buffer leaves them where the
+    /// guest's own backpressure can see them.
+    fn send_edge(&mut self, conn: u32, ring: u32) -> bool {
+        let queued = self.rings.borrow().queued(ring);
+        if queued == 0 {
+            return false;
+        }
+        let mut bytes = vec![0u8; queued];
+        self.rings.borrow().peek(ring, &mut bytes);
+        let tx = edge_path(conn, &[b"tx"]);
+        if self.store.write(&borrowed(&tx), &bytes) != crate::abi::StoreOutcome::Present {
+            return false;
+        }
+        self.rings.borrow_mut().take(ring, &mut bytes);
+        true
+    }
+
+    /// Tells the network an edge connection is over, having first sent
     /// whatever the guest wrote and had not sent yet.
     ///
     /// The flush is the point. A program that writes a reply and closes has
@@ -1922,76 +2081,24 @@ impl<S: crate::abi::Store, M: crate::machine::Machine> crate::syscall::Kernel<'_
     /// data and then the FIN, and this is that, over the store.
     ///
     /// `how` is `close` for both directions or `shutdown` for the write
-    /// half, which the host turns into the same two things a kernel does.
+    /// half: a null written to the connection closes it, and a null written
+    /// to its `shutdown` half-closes it, as spec 15 has them.
     pub(crate) fn end_edge(&mut self, conn: u32, ring: u32, how: &[u8]) {
-        let queued = self.rings.borrow().queued(ring);
-        if queued > 0 {
-            let mut bytes = vec![0u8; queued];
-            self.rings.borrow_mut().take(ring, &mut bytes);
-            let path = edge_path(conn, b"tx");
-            let borrowed: Vec<&[u8]> = path.iter().map(|held| held.as_slice()).collect();
-            self.store.write(&borrowed, &bytes);
-        }
-        let path = edge_path(conn, b"ctl");
-        let borrowed: Vec<&[u8]> = path.iter().map(|held| held.as_slice()).collect();
-        self.store.write(&borrowed, how);
-    }
-
-    /// One line of the host's event stream.
-    fn handle_event(&mut self, line: &[u8]) -> bool {
-        let mut words = line.split(|byte| *byte == b' ');
-        let kind = words.next().unwrap_or(b"");
-        let number = |held: Option<&[u8]>| -> Option<u32> {
-            core::str::from_utf8(held?).ok()?.trim().parse().ok()
+        self.send_edge(conn, ring);
+        let path = match how {
+            b"shutdown" => edge_path(conn, &[b"shutdown"]),
+            _ => {
+                self.sockets.borrow_mut().quiet.retain(|held| *held != conn);
+                edge_path(conn, &[])
+            }
         };
-        match kind {
-            b"open" => {
-                let (Some(conn), Some(port)) = (number(words.next()), number(words.next())) else {
-                    return false;
-                };
-                // Who connected, which `accept4` and `getpeername` answer
-                // with — and which nginx writes into its access log, so a
-                // container whose log says `unix:` for every request is one
-                // that dropped this on the floor.
-                let peer = words.next().and_then(peer_address).unwrap_or_default();
-                if self.accept_edge(conn, port as u16, peer.clone()) {
-                    return true;
-                }
-                self.sockets.borrow_mut().held_edges.push(HeldEdge {
-                    conn,
-                    port: port as u16,
-                    peer,
-                    ended: false,
-                });
-                false
-            }
-            b"data" => {
-                let Some(conn) = number(words.next()) else {
-                    return false;
-                };
-                // A held connection's bytes stay with the host, which keeps
-                // them until they are asked for.
-                self.drain_edge(conn)
-            }
-            b"eof" => {
-                let Some(conn) = number(words.next()) else {
-                    return false;
-                };
-                if let Some(held) = self.sockets.borrow_mut().held_edges.iter_mut().find(|held| held.conn == conn) {
-                    held.ended = true;
-                    return false;
-                }
-                self.end_edge_input(conn)
-            }
-            _ => false,
-        }
+        self.store.write(&borrowed(&path), b"null");
     }
 
     /// Takes what is left of an edge connection's input, then lets go of
     /// the writing end — which makes the guest's next read drain and then
     /// return zero, exactly as a pipe whose last writer closed does.
     fn end_edge_input(&mut self, conn: u32) -> bool {
-        self.drain_edge(conn);
         let Some(id) = self.socket_for_edge(conn) else {
             return false;
         };
@@ -2023,10 +2130,8 @@ impl<S: crate::abi::Store, M: crate::machine::Machine> crate::syscall::Kernel<'_
                 self.sockets.borrow_mut().held_edges.push(edge);
                 continue;
             }
-            match edge.ended {
-                true => self.end_edge_input(edge.conn),
-                false => self.drain_edge(edge.conn),
-            };
+            self.quieten(edge.conn, false);
+            self.take_edge(edge.conn);
         }
     }
 
@@ -2068,12 +2173,14 @@ attach_endpoint(&mut self.rings.borrow_mut(), down, up);
         sockets.enqueue(listener, accepted).is_ok()
     }
 
-    /// Takes what the host has for a connection, up to the ring's room.
+    /// Takes what the network has for a connection, up to the ring's room,
+    /// answering whether anything changed.
     ///
-    /// The room is *in the path*, so the host never delivers more than
-    /// there is space for — which is how the guest's backpressure reaches
-    /// all the way back to whoever is talking to us.
-    fn drain_edge(&mut self, conn: u32) -> bool {
+    /// The room is *in the path* (`rx/{max}`), so the network never
+    /// delivers more than there is space for — which is how the guest's
+    /// backpressure reaches all the way back to whoever is talking to us.
+    /// An empty answer is the end of the input; an absent one, nothing yet.
+    fn take_edge(&mut self, conn: u32) -> bool {
         let Some(id) = self.socket_for_edge(conn) else {
             return false;
         };
@@ -2087,31 +2194,39 @@ attach_endpoint(&mut self.rings.borrow_mut(), down, up);
         };
         let room = self.rings.borrow().room(receive);
         if room == 0 {
-            // Announced with nowhere to put it: asked for again later.
+            // Nowhere to put it: asked for again as the ring empties, and
+            // not listed until then.
             if let Some(socket) = self.sockets.borrow_mut().get_mut(id) {
                 socket.edge_more = true;
             }
+            self.quieten(conn, true);
             return false;
         }
-        let path: Vec<Vec<u8>> = vec![
-            b"iso".to_vec(),
-            b"net".to_vec(),
-            b"conn".to_vec(),
-            conn.to_string().into_bytes(),
-            b"rx".to_vec(),
-            room.to_string().into_bytes(),
-        ];
-        let borrowed: Vec<&[u8]> = path.iter().map(|held| held.as_slice()).collect();
+        let path = edge_path(conn, &[b"rx", room.to_string().as_bytes()]);
         let mut bytes = Vec::new();
-        let present = self.store.read(&borrowed, &mut bytes) == crate::abi::StoreOutcome::Present;
+        let outcome = self.store.read(&borrowed(&path), &mut bytes);
         if let Some(socket) = self.sockets.borrow_mut().get_mut(id) {
-            socket.edge_more = present && bytes.len() >= room;
+            socket.edge_more = outcome == crate::abi::StoreOutcome::Present && bytes.len() >= room;
         }
-        if !present || bytes.is_empty() {
-            return false;
+        match outcome {
+            crate::abi::StoreOutcome::Absent => false,
+            // The end of the input, or a connection that failed or was
+            // reset: either way there is nothing more to read, and the
+            // network is told to stop saying so.
+            crate::abi::StoreOutcome::Present if bytes.is_empty() => {
+                self.quieten(conn, true);
+                self.end_edge_input(conn)
+            }
+            crate::abi::StoreOutcome::Failed => {
+                self.quieten(conn, true);
+                self.end_edge_input(conn)
+            }
+            crate::abi::StoreOutcome::Present => {
+                self.quieten(conn, false);
+                self.rings.borrow_mut().give(receive, &bytes);
+                true
+            }
         }
-        self.rings.borrow_mut().give(receive, &bytes);
-        true
     }
 
     fn socket_for_edge(&self, conn: u32) -> Option<u32> {

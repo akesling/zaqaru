@@ -154,17 +154,20 @@ impl Store for HostStore {
 /// A write's payload as the value its path carries.
 ///
 /// The kernel hands every store raw bytes, and only the path says what they
-/// are: the console and the network carry bytes; the Block's declaration
-/// of itself and its answers to the Server Protocol are JSON documents the
-/// kernel built, and cross as the values they spell; the exit status is an
-/// integer; and everything else — the logs, the telemetry — is text,
-/// unless a program wrote something that is not.
+/// are: the console, a connection's `tx` and a USB transfer carry bytes;
+/// the Block's declaration of itself, its answers to the Server Protocol
+/// and its requests of the network are JSON documents the kernel built, and
+/// cross as the values they spell; the exit status is an integer; and
+/// everything else — the logs, the telemetry — is text, unless a program
+/// wrote something that is not.
 fn encode(path: &[&[u8]], data: &[u8], out: &mut Vec<u8>) -> Result<(), &'static str> {
     match path {
-        [b"iso", b"console", b"tx" | b"err"] | [b"iso", b"net", ..] | [b"services", b"usb", ..] => {
+        [b"iso", b"console", b"tx" | b"err"] | [b"services", b"network", .., b"tx"] | [b"services", b"usb", ..] => {
             cbor::bytes(data, out)
         }
-        [b"iso", b"self", b"interface"] | [b"iso", b"server", ..] => cbor::from_json(data, out)?,
+        [b"iso", b"self", b"interface"] | [b"iso", b"server", ..] | [b"services", b"network", ..] => {
+            cbor::from_json(data, out)?
+        }
         [b"iso", b"shutdown", b"complete"] => {
             let status = core::str::from_utf8(data)
                 .ok()

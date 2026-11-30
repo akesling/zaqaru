@@ -271,7 +271,7 @@ fn attribute(hot: &[(u64, u64)], total: u64, maps: &str, profile_out: Option<&Pa
 #[derive(Clone)]
 struct Terminal {
     trace: bool,
-    /// The `/iso/net` broker, when the caller asked for one with `-p`.
+    /// The `services/network` broker, when the caller asked for one with `-p`.
     ///
     /// Shared rather than cloned: a fork copies the store, and two processes
     /// with separate copies of the network would each accept a different
@@ -316,8 +316,7 @@ impl Store for Terminal {
             };
         }
         // The edge, if this container was given one.
-        if path.first().map(|held| *held) == Some(&b"iso"[..])
-            && path.get(1).map(|held| *held) == Some(&b"net"[..])
+        if path.starts_with(kernel::paths::NETWORK)
         {
             let Some(net) = self.net.as_ref() else {
                 return StoreOutcome::Absent;
@@ -362,8 +361,7 @@ impl Store for Terminal {
 
     fn write(&mut self, path: &[&[u8]], bytes: &[u8]) -> StoreOutcome {
         use std::io::Write;
-        if path.first().map(|held| *held) == Some(&b"iso"[..])
-            && path.get(1).map(|held| *held) == Some(&b"net"[..])
+        if path.starts_with(kernel::paths::NETWORK)
         {
             let Some(net) = self.net.as_ref() else {
                 return StoreOutcome::Absent;

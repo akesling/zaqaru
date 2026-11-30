@@ -59,11 +59,16 @@ pub const RANDOM_SEED: &[&[u8]] = &[b"iso", b"random", b"bytes", b"32"];
 pub const TIME_REALTIME: &[&[u8]] = &[b"iso", b"time", b"now_unix_ns"];
 pub const TIME_MONOTONIC: &[&[u8]] = &[b"iso", b"time", b"monotonic"];
 
-/// The network edge. A container with nothing mounted here has `lo` and
-/// nothing else, which is exactly a Linux network namespace with no
-/// interfaces attached.
-pub const NET_LISTEN: &[&[u8]] = &[b"iso", b"net", b"listen"];
-pub const NET_EVENTS: &[&[u8]] = &[b"iso", b"net", b"events"];
+/// The network edge: Isotope's network profile, `structfs.network` (spec
+/// 15), granted at the mount it suggests. A container with nothing granted
+/// here has `lo` and nothing else, which is exactly a Linux network
+/// namespace with no interfaces attached.
+pub const NETWORK: &[&[u8]] = &[b"services", b"network"];
+/// `{"port": n}` written here listens on a port of the host's.
+pub const NETWORK_LISTEN: &[&[u8]] = &[b"services", b"network", b"tcp", b"listen"];
+/// The readiness lens: every listener with a connection to accept and every
+/// connection with something to read, in one read that never waits.
+pub const NETWORK_READY: &[&[u8]] = &[b"services", b"network", b"tcp", b"ready"];
 
 /// Where USB devices are granted: see [`crate::usb`] for what a provider
 /// serves there. A granted service rather than an `iso/` path, as the

@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import {Edge} from './zaqaru.js';
 import {httpRequest,websocket} from './virtual-network.mjs';
 const bytes=value=>new TextEncoder().encode(value), text=value=>new TextDecoder().decode(value);
-const path=(id,leaf)=>['iso','net','conn',String(id),leaf].map(bytes);
+const path=(id,leaf)=>['services','network','tcp','conns',String(id),...(leaf?[leaf]:[])].map(bytes);
 const tick=()=>new Promise(resolve=>setTimeout(resolve,0));
-function fixture(){const edge=new Edge([8888]);edge.listening.add(8888);return edge;}
+function fixture(){const edge=new Edge([8888]);edge.write(['services','network','tcp','listen'].map(bytes),bytes('{"port":8888}'));return edge;}
 
 test('streaming peer sends successive writes and receives bytes before close',async()=>{
  const edge=fixture(),received=[];let closed=false;
@@ -13,7 +13,7 @@ test('streaming peer sends successive writes and receives bytes before close',as
  socket.send(bytes('one'));socket.send(bytes('two'));assert.equal(text(edge.connections[0].incoming),'onetwo');
  edge.write(path(0,'tx'),bytes('reply'));await tick();assert.deepEqual(received,['reply']);assert.equal(closed,false);
  socket.close();assert.throws(()=>socket.send(bytes('late')));
- edge.write(path(0,'ctl'),bytes('close'));await tick();assert.equal(closed,true);
+ edge.write(path(0),bytes('null'));await tick();assert.equal(closed,true);
 });
 test('binary chunked HTTP response split across writes',async()=>{
  const edge=fixture();const pending=httpRequest(edge,8888,{path:'/api'});
@@ -30,7 +30,7 @@ test('Content-Length completes without waiting for connection close',async()=>{
 });
 test('truncated responses reject instead of returning partial success',async()=>{
  const edge=fixture(),pending=httpRequest(edge,8888,{});const rejected=assert.rejects(pending,/incomplete/);
- edge.write(path(0,'tx'),bytes('HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nx'));edge.write(path(0,'ctl'),bytes('close'));await rejected;
+ edge.write(path(0,'tx'),bytes('HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nx'));edge.write(path(0),bytes('null'));await rejected;
 });
 test('unpublished virtual port rejects',async()=>{
  await assert.rejects(httpRequest(new Edge(),8888,{}),/not reachable/);
@@ -56,7 +56,7 @@ test('WebSocket failure permits reentrant close from an error handler',async()=>
  const edge=fixture();let error;
  const socket=websocket(edge,8888,{path:'/channels',onError:value=>{error=value;socket.close();}});
  edge.write(path(0,'tx'),bytes('HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n'));
- edge.write(path(0,'ctl'),bytes('close'));
+ edge.write(path(0),bytes('null'));
  for(let i=0;i<20&&!error;i++)await tick();
  assert.match(error,/upgrade rejected/);
  assert.doesNotThrow(()=>socket.close());
@@ -67,7 +67,7 @@ test('historical replay cannot write to or close live browser sockets',async()=>
  const socket=edge.open(8888,{onData:data=>received.push(text(data)),onClose:()=>closed=true});
  const replay=edge.snapshot();
  replay.write(path(0,'tx'),bytes('historical response'));
- replay.write(path(0,'ctl'),bytes('close'));
+ replay.write(path(0),bytes('null'));
  await tick();assert.deepEqual(received,[]);assert.equal(closed,false);
  socket.send(bytes('still live'));
  edge.write(path(0,'tx'),bytes('live response'));await tick();
