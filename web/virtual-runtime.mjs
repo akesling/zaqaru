@@ -49,5 +49,5 @@ export class VirtualRuntime {
     const parsed=new URL(url);parsed.protocol=parsed.protocol==='wss:'?'https:':'http:';
     return websocket(this.edge,this.demo.port,{...this.route(parsed.href),protocols,token:this.demo.token,...callbacks});
   }
-  inspect(){return {statistics:this.container.value('statistics'),processes:this.container.value('processes'),stderr:text(this.container.mounts.readback(['iso','console','stderr'])??new Uint8Array()).slice(-4000)};}
+  inspect(){return {statistics:this.container.value('statistics'),processes:this.container.value('processes'),stderr:text(this.container.mounts.readback(['iso','console','err'])??new Uint8Array()).slice(-4000)};}
 }

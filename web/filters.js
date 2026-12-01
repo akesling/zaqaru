@@ -32,13 +32,13 @@ export function isEmpty(spec) {
 }
 
 /// A host path as the dropdown groups it: its segments up to the first
-/// that names one of many (a connection's number, a pid), at most three —
+/// that names one of many (a connection's number, a pid), at most four —
 /// `services/network/tcp/conns`, `iso/time/monotonic`.
 export function pathGroup(path) {
   const parts = path.split("/").filter(Boolean);
   const out = [];
   for (const part of parts) {
-    if (/^\d+$/.test(part) || out.length === 3) break;
+    if (/^\d+$/.test(part) || out.length === 4) break;
     out.push(part);
   }
   return out.join("/");

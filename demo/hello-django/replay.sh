@@ -39,7 +39,7 @@ kill -INT "$container"
 for _ in $(seq 20); do kill -0 "$container" 2>/dev/null || break; sleep 2; done
 kill -9 "$container" 2>/dev/null || true
 
-# No `-p`. Nothing is listening, nothing is mounted at `/iso/net`, and the
+# No `-p`. Nothing is listening, nothing is mounted at `/services/network`, and the
 # session is served entirely from the tape.
 echo "replaying, with no network"
 "${RUN[@]}" "$OUT/hello-django.wasm" --replay "$OUT/session.bin" > "$OUT/replayed.txt" 2>&1

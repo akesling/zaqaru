@@ -106,7 +106,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     await runtime.load(readFileSync(modulePath), readFileSync(snapshotPath), jupyterDemo, console.error);
     await checkJupyter(runtime);
   } catch (error) {
-    console.error(decodeText(runtime.container?.mounts.readback(['iso', 'console', 'stderr']) ?? new Uint8Array()));
+    console.error(decodeText(runtime.container?.mounts.readback(['iso', 'console', 'err']) ?? new Uint8Array()));
     throw error;
   } finally { runtime.stop(); }
 }
