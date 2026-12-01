@@ -564,6 +564,82 @@ it, and only a second one, or the deadline, kill.
 the run sat for minutes until SIGTERM was sent by hand. It was not a hang
 in either project.
 
+## The other demos: Hubris, Doom and Jupyter
+
+The stages above were checked against the test suites, a C program, a TCP
+server and Django. The repo's other three demos had not been run on the
+branch, so they were run after the fact.
+
+None of the three images depends on code the branch changed. The board
+benches carry `zaqaru-m0`, which is `crates/armv6m`, and the branch doesn't
+touch it. The Jupyter image is stock Python. So the images already built
+from `main` (`zaqaru-hubris-bench`, `zaqaru-doom-bench`, `zaqaru-jupyter`)
+were `docker save`d and baked with the branch's `zaqaru`. Everything a
+module does with the store comes from the guest and kernel linked in at
+bake time.
+
+| Demo | Check | Result |
+|---|---|---|
+| Hubris | `demo/hubris/check.mjs` (Node) | pass. Port 80 greets; `humility tasks` lists 24 tasks through the kernel's probe, 2.7 billion instructions, 16 s |
+| Hubris | `demo/hubris/replay.mjs` (Node) | pass. From each of 3 checkpoints, about 1,850 board reads, all identical to the live run; 12 of 12 seeks land on exactly the instant asked for |
+| Hubris | `demo/hubris/idle.mjs` (Node) | pass. 300,000 idle turns |
+| Hubris | under `fw`, `-p 80 -p 3333` | pass. Greets in 3 s; `humility tasks` in 58 s; the board's GDB server answers `?` and `monitor advance 10ms` |
+| Doom | `demo/doom/check.mjs` (Node, 30 s) | pass. A new game from the menu; 978 frames shown, the board at 93% of real time |
+| Doom | under `fw`, `-p 80` | runs. Greets in 2 s; keys are typed through the door; the board's summary reads 17.2 s simulated after 40 s with no faults. The panel cannot be seen (below) |
+| Jupyter | `web/preboot.mjs` then `web/check-jupyter.mjs` (Node) | pass. Booted to listening and snapshotted in 156 s (16 billion instructions). From the snapshot: kernel_info, `1 + 1` = 2, file save and read, session shutdown |
+| Jupyter | under `fw`, `-p 8888` | pass. A cold boot answers `/api` after 276 s; then the same sequence as the Node check, over a real WebSocket |
+
+`fw` times are under amd64 emulation in Docker on the Mac, and the Node
+times are native. They are not comparable with each other.
+
+The Hubris replay is the strongest check here. It restores a checkpoint
+and replays the tape. Every read answer on the tape now crosses the
+CBOR translation of stage 3, so a byte of drift anywhere in that path
+would show up as a board that differs.
+
+**[zaqaru] Two renames that stage 2 missed, found by reading the demo
+checks.**
+
+- `web/virtual-runtime.mjs` (`inspect()`) and `web/check-jupyter.mjs` (its
+  failure path) still read stderr at `iso/console/stderr`. The
+  `iso/console/err` leaf answers absent there, so the virtual demos'
+  stderr pane would have shown nothing, and a failing Jupyter check would
+  have printed nothing. Neither path is exercised by a passing test,
+  which is how they survived.
+- `web/filters.js` `pathGroup` stops at three segments. That was enough
+  for `iso/net/conn`, but it cuts every `services/network/tcp/...` path
+  down to `services/network/tcp`. So the debugger's path filter lumped
+  connections, listeners and the readiness lens together. Stage 4 changed
+  the function's comment to name `services/network/tcp/conns` but left
+  the code alone. `web/filters.test.mjs` didn't catch it, because its data
+  was still `iso/net/conn/7/data`. Moving the test data to the new paths
+  made the test fail, and raising the cap to four fixed it.
+
+The lesson is that a rename has to move the test data too. Data that
+still uses old names keeps testing the old shape. All three are fixed on
+the branch, along with a comment in `demo/hello-django/replay.sh`.
+
+**[featherweight] A board's display has nowhere to go under `fw`.** Doom
+draws to the emulated LTDC panel. The page and `check.mjs` read it with
+`container.value("board")`, which is one of the debugger's own exports,
+not the store. Under `fw` the game runs and takes keys, but its picture
+cannot be seen. The door's `board` summary has no display line to count
+frames from. This is the same gap as asks 1–3, from the other side: an
+observation channel the Block offers, which isn't a path in its
+namespace. Adding a framebuffer path to the store would work around it
+for Doom. It wouldn't help the debugger in general.
+
+**[zaqaru] A psutil traceback when the kernel shuts down, seen only under
+`fw`.** When the Jupyter session is deleted, ipykernel's
+`_progressively_terminate_all_children` calls `psutil.Process()`, which
+raises `NoSuchProcess (pid=3)`. That means zaqaru's `/proc` is missing
+something psutil reads for its own process. The traceback is visible
+under `fw` because `fw` shows the guest's stderr, while the Node check
+discards it unless the check fails. It doesn't change the outcome: the
+session is deleted with a 204. It comes from `/proc`, which the branch
+doesn't touch, so it probably predates the migration. That hasn't been
+checked against `main`.
+
 ## Where this leaves things
 
 All five stages are on `featherweight-migration`, one commit each. The
@@ -578,7 +654,9 @@ A zaqaru container now:
 - declares and speaks CBOR;
 - reaches the network through spec 15;
 - runs, unmodified, under the published `fw` 0.5.0: a C program, a TCP
-  server on a published port, and the Django demo;
+  server on a published port, the Django demo, Jupyter (a notebook
+  kernel driven over a WebSocket), and the Hubris bench (its terminal
+  and the board's GDB server). Doom runs but can't be seen;
 - and runs as a Block inside an embedder through `featherweight-runtime`
   from crates.io, a turn at a time, via `zaqaru-featherweight`.
 

@@ -39,7 +39,12 @@ come from
   - a C program that forks and pipes;
   - a TCP server on a port published with `-p` and granted `$net`;
   - the Django demo (nginx, gunicorn and Django), answering concurrent
-    requests.
+    requests;
+  - Jupyter, with a Python kernel running a cell over a WebSocket;
+  - an emulated STM32 running Hubris, with Humility attached through its
+    debug probe and the board's GDB server on its own port. A Doom build
+    of the same board runs too, but its display can only be read through
+    our debugger's exports, so under `fw` it can't be seen.
 - **As a dependency.** `zaqaru-featherweight` is a `WasmBlockDriver` on
   `featherweight-runtime` from crates.io. It runs a container a turn at a
   time and reports its cost in x86 instructions to the run's meter.
