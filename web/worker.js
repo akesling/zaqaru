@@ -540,9 +540,10 @@ async function joinLan(asked, relay = null) {
 /// This page's agent in the lobby (see lobby.js), beside the live board: it
 /// hears the board's game through the container's server, and tells the
 /// page how the lobby stands.
-async function startLobby({ join, name, size }, { hub, port, node }, bench) {
+let lobbyAgent = null; // this page's agent in the lobby, if it is in one
+async function startLobby({ join, name, size, party }, { hub, port, node }, bench) {
   const { LobbyAgent } = await import("./lobby.js");
-  const agent = new LobbyAgent({
+  const agent = (lobbyAgent = new LobbyAgent({
     id: node.id(),
     name: name || `player-${node.id().slice(0, 4)}`,
     hub,
@@ -557,8 +558,9 @@ async function startLobby({ join, name, size }, { hub, port, node }, bench) {
         return "";
       }
     },
+    party: party || null,
     onState: (state) => postMessage({ type: "lobby", ...state }),
-  });
+  }));
   setInterval(() => agent.tick(), 500);
 }
 
@@ -825,6 +827,11 @@ onmessage = async (event) => {
   wake();
   try {
     if (message.type === "load") await load(message);
+    // What the player asks of the lobby: see lobby.js.
+    else if (message.type === "lobby-ready") lobbyAgent?.setReady(message.on);
+    else if (message.type === "lobby-party") lobbyAgent?.startParty();
+    else if (message.type === "lobby-leave") lobbyAgent?.joinParty(null);
+    else if (message.type === "lobby-play") lobbyAgent?.play();
     else if (message.type === "advance") await advance(message.by);
     else if (message.type === "run") run().catch((why) => postMessage({ type: "error", message: String(why?.stack ?? why) }));
     else if (message.type === "pause") {

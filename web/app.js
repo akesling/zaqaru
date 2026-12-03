@@ -2371,7 +2371,7 @@ async function loadFiles(moduleFile, tapeFile, snapshotFile, every) {
   const snapshot = snapshotFile ? await snapshotFile.arrayBuffer() : null;
   const publish = $("publish").value.split(",").map((s) => Number(s.trim())).filter(Boolean);
   const budget = Number($("budget").value) / 100;
-  worker.postMessage({ type: "load", module, tape, snapshot, checkpointEvery: every, budget, publish, lan: params.get("lan"), relay: params.get("relay"), lobby: params.get("lobby") ? { join: params.get("lobby"), name: params.get("name"), size: Number(params.get("quad")) || 4 } : null, demo: webDemo ? { ...webDemo, origin: location.origin, prefix: `/web/virtual/${demoName}/` } : null }, [module, tape, snapshot].filter(Boolean));
+  worker.postMessage({ type: "load", module, tape, snapshot, checkpointEvery: every, budget, publish, lan: params.get("lan"), relay: params.get("relay"), lobby: params.get("lobby") ? { join: params.get("lobby"), name: params.get("name"), size: Number(params.get("quad")) || 4, party: params.get("party") } : null, demo: webDemo ? { ...webDemo, origin: location.origin, prefix: `/web/virtual/${demoName}/` } : null }, [module, tape, snapshot].filter(Boolean));
 }
 $("load").onclick = () => {
   const module = $("module").files[0];
@@ -2454,7 +2454,9 @@ window.zaqaruDebug = {
 
 /// This page's LAN, if it has one: where it stands, who is on it, and for
 /// a page hosting one, the link that brings another page's board onto it.
+let lanTicket = null; // the LAN's ticket, for invites to it
 function showLan({ state, ticket, peers = [] }) {
+  if (ticket) lanTicket = ticket;
   let bar = $("lan-bar");
   if (!bar) {
     bar = document.createElement("div");
@@ -2472,29 +2474,51 @@ function showLan({ state, ticket, peers = [] }) {
 }
 
 /// The lobby, as this page's agent last heard it: who this page is and what
-/// its board is doing, who waits, and each match with who is still alive.
-function showLobby({ name, state, match, lobby }) {
+/// its board is doing, the open round, the parties and the matches; and
+/// what the player can do — be ready for the next round, or start a party
+/// and invite people to it, and start its match.
+function showLobby({ id, name, state, match, lobby, ready, party }) {
   let panel = $("lobby-panel");
   if (!panel) {
     panel = document.createElement("div");
     panel.id = "lobby-panel";
-    panel.style.cssText = "padding:6px 12px;font:13px/1.5 ui-monospace,Menlo,monospace;border-bottom:1px solid #8884";
+    panel.style.cssText = "padding:6px 12px;font:13px/1.6 ui-monospace,Menlo,monospace;border-bottom:1px solid #8884";
     ($("lan-bar") ?? document.body.firstChild).after(panel);
+    panel.addEventListener("click", (event) => {
+      const act = event.target.dataset?.act;
+      if (act === "ready") worker.postMessage({ type: "lobby-ready", on: event.target.checked });
+      else if (act === "party") worker.postMessage({ type: "lobby-party" });
+      else if (act === "leave") worker.postMessage({ type: "lobby-leave" });
+      else if (act === "play") worker.postMessage({ type: "lobby-play" });
+      else if (act === "copy") navigator.clipboard?.writeText(event.target.dataset.link);
+    });
   }
   const esc = (t) => String(t).replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
-  const doing = { waiting: "waiting for a match", assigned: "joining a match", serving: "serving a match", playing: "playing", dead: "dead: watching the rest", out: "out" }[state] ?? state;
-  const queue = lobby?.queue?.map((q) => esc(q.name)).join(", ") || "nobody";
-  const matches = (lobby?.matches ?? [])
-    .map((m) => `<div>${esc(m.id)}${m.launched ? "" : " (starting)"}: ${m.players.map((p) => `${p.alive ? "" : "<s>"}${esc(p.name)}${p.server ? "*" : ""}${p.alive ? "" : "</s>"}`).join(" · ")}</div>`)
-    .join("");
-  panel.innerHTML = `<b>LOBBY</b> ${esc(name)} — ${doing}${match ? ` in ${esc(match.id)} as ${match.role}` : ""}<div>queue (matches of ${lobby?.size ?? "?"}): ${queue}</div>${matches}`;
+  const doing = { waiting: "in the lobby", assigned: "joining a match", serving: "serving a match", playing: "playing", dead: "dead: watching the rest", out: "out" }[state] ?? state;
+  const who = (p) => `${p.alive === false ? "<s>" : ""}${esc(p.name)}${p.server ? "*" : ""}${p.alive === false ? "</s>" : ""}`;
+  const lines = [`<b>LOBBY</b> ${esc(name)} — ${doing}${match ? ` in ${esc(match.id)} as ${match.role}` : ""}`];
+  const mine = lobby?.parties?.find((p) => p.leader === party);
+  if (party) {
+    const invite = new URL(location.href);
+    if (lanTicket) invite.searchParams.set("lobby", lanTicket);
+    invite.searchParams.set("party", party);
+    invite.searchParams.delete("name");
+    const leading = party === id;
+    lines.push(`party of ${esc(mine?.name ?? "…")}: ${(mine?.members ?? []).map(who).join(" · ") || "…"} — <a href="${esc(invite)}" target="_blank" rel="noopener">invite link</a> <button type="button" data-act="copy" data-link="${esc(invite)}">copy</button>${leading ? ` <button type="button" data-act="play" ${(mine?.members?.filter((m) => m.free).length ?? 0) < 2 ? "disabled" : ""}>start match</button>` : ""} <button type="button" data-act="leave">leave party</button>`);
+  } else {
+    lines.push(`<label><input type="checkbox" data-act="ready" ${ready ? "checked" : ""}> ready for the next round</label> · or <button type="button" data-act="party">start a party</button>`);
+  }
+  const round = lobby?.round;
+  if (round) lines.push(`next round (up to ${lobby.size}): ${round.players.map(who).join(" · ") || "nobody ready"}${round.startsIn !== null ? ` — starts in ${Math.ceil(round.startsIn / 1000)} s, or when full` : ""}`);
+  for (const m of lobby?.matches ?? []) lines.push(`${esc(m.id)}${m.launched ? "" : " (starting)"}${m.party ? " (party)" : ""}: ${m.players.map(who).join(" · ")}`);
+  const others = (lobby?.here ?? []).filter((p) => !p.ready && !p.party && !p.playing).map((p) => esc(p.name));
+  if (others.length) lines.push(`here: ${others.join(", ")}`);
+  panel.innerHTML = lines.map((l) => `<div>${l}</div>`).join("");
 }
 
-// `&relay=URL` puts this page's iroh node on that relay rather than the one
-// the build compiled in (see tools/lan-iroh/build.sh).
 // `&lobby=host` makes this page the lobby's matchmaker and its LAN's host;
-// `&lobby=TICKET` joins one; `&name=` names the player and `&quad=N` sets
-// the players a match (4).
+// `&lobby=TICKET` joins one; `&name=` names the player, `&quad=N` sets the
+// most players a match (4), and `&party=ID` joins that player's party.
 // `&lan=host` puts a live board's Ethernet on a LAN this page hosts over
 // iroh, and `&lan=TICKET` joins the one a page hosting it shows the ticket of.
 // `?module=…&tape=…` replays from URLs on the same origin; `?module=…&live=8080`

@@ -127,6 +127,11 @@ if (scenario === "lobby") {
   const ticket = new URL(invite).searchParams.get("lobby");
   for (let i = 1; i < pages; i++) tabs.push(await tab(lobbyPage(ticket, names[i])));
   const panel = (t) => t.evaluate(`document.querySelector("#lobby-panel")?.innerText ?? ""`);
+  // Each player says they are ready, as a click on the panel's box would.
+  for (const t of tabs) {
+    await until("the lobby panel", () => t.evaluate(`!!document.querySelector('#lobby-panel [data-act="ready"]')`), 120_000);
+    await t.evaluate(`document.querySelector('#lobby-panel [data-act="ready"]').click()`);
+  }
   const queued = await until("every page in the lobby", async () => {
     const text = await panel(tabs[0]);
     return names.slice(0, pages).every((n) => text.includes(n)) ? text : null;

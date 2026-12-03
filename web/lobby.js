@@ -1,8 +1,16 @@
-// The lobby: pages whose boards share a LAN (see lan.js) wait in one queue
-// and split off into matches of `size` players — quads, at four — of a
-// one-life deathmatch. A player who dies leaves the match and is back in
-// the queue for the next one; a match ends when one player is left alive,
-// and everyone in it returns to the queue.
+// The lobby: pages whose boards share a LAN (see lan.js) meet there and
+// play one-life deathmatches of up to `size` players — quads, at four. A
+// player gets into a match one of two ways:
+//
+// - Ready: a flag any player can set. Ready players fill the next open
+//   round, which starts when it is full, or ROUND_WAIT after it has two.
+//   A ready player who dies is back in the next round at once.
+// - A party: a player starts one and shares its invite; those who join
+//   play together when its leader starts a match, and are a party again
+//   after it.
+//
+// A player who dies leaves the match; a match ends when one player is left
+// alive, and everyone in it is back in the lobby.
 //
 // Each page has an agent: a node on the LAN of its own, speaking to the
 // other agents in Ethernet frames of their own type (LOBBY_TYPE), which the
@@ -28,6 +36,8 @@ const BROADCAST = new Uint8Array([0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
 
 /// How long a page may go unheard before the matchmaker forgets it.
 const GONE_MS = 15_000;
+/// How long an open round with two or more players waits for more.
+export const ROUND_WAIT_MS = 20_000;
 /// How often an agent says it is here, and the matchmaker what stands.
 const EVERY_MS = 2_000;
 
@@ -95,8 +105,8 @@ export class LobbyAgent {
   /// player's; `hub`: the page's hub; `port`: its board's LanPort; `bench`:
   /// its BenchPort; `serial()`: the board's serial text so far; `host`:
   /// whether this page keeps the queue; `size`: players a match.
-  constructor({ id, name, hub, port, bench, serial, host = false, size = 4, onState = null, now = () => Date.now() }) {
-    Object.assign(this, { id, name, port, bench, serial, size, onState, now });
+  constructor({ id, name, hub, port, bench, serial, host = false, size = 4, ready = false, party = null, onState = null, now = () => Date.now() }) {
+    Object.assign(this, { id, name, port, bench, serial, size, onState, now, ready, party });
     this.mac = macOf(id);
     this.hub = null;
     hub.attach(this);
@@ -214,22 +224,49 @@ export class LobbyAgent {
 
   say() {
     this.saidAt = this.now();
-    this.send({ t: "here", id: this.id, name: this.name, address: this.address, state: this.state, match: this.match?.id ?? null });
+    this.send({ t: "here", id: this.id, name: this.name, address: this.address, state: this.state, match: this.match?.id ?? null, ready: this.ready, party: this.party });
+  }
+
+  // ---- what the player asks for ----
+
+  /// Into the next open round, or out of the rounds.
+  setReady(on) {
+    this.ready = !!on;
+    this.say();
+    this.told();
+  }
+  /// A party of this player's own, which others join by its id.
+  startParty() {
+    this.party = this.id;
+    this.ready = false;
+    this.say();
+    this.told();
+  }
+  joinParty(party) {
+    this.party = party || null;
+    if (this.party) this.ready = false;
+    this.say();
+    this.told();
+  }
+  /// The party's leader starts its match, with whoever of it is here.
+  play() {
+    if (this.party !== this.id) return;
+    this.send({ t: "start", party: this.party });
   }
 
   told() {
-    this.onState?.({ id: this.id, name: this.name, state: this.state, match: this.match, address: this.address, lobby: this.lobby, host: !!this.matchmaker });
+    this.onState?.({ id: this.id, name: this.name, state: this.state, match: this.match, address: this.address, lobby: this.lobby, host: !!this.matchmaker, ready: this.ready, party: this.party });
   }
 }
 
-/// The queue and the matches, kept by one page's agent.
+/// The rounds and the matches, kept by one page's agent.
 export class Matchmaker {
   constructor(agent) {
     this.agent = agent;
     this.size = agent.size;
-    this.pages = new Map(); // id -> { name, address, heard, match }
-    this.queue = []; // ids, longest waiting first
-    this.matches = new Map(); // id -> { server, players, alive, launched }
+    this.pages = new Map(); // id -> { name, address, heard, match, ready, readySince, party }
+    this.round = { players: [], since: null }; // the open round filling up
+    this.matches = new Map(); // id -> { server, players, alive, launched, clientsTold, party }
     this.next = 1;
     this.toldAt = -Infinity;
   }
@@ -237,10 +274,15 @@ export class Matchmaker {
   hear(message) {
     const now = this.agent.now();
     if (message.t === "here") {
-      const page = this.pages.get(message.id) ?? { match: null };
-      Object.assign(page, { name: message.name, address: message.address, heard: now });
+      const page = this.pages.get(message.id) ?? { match: null, readySince: null };
+      if (message.ready && !page.ready) page.readySince = now;
+      Object.assign(page, { name: message.name, address: message.address, heard: now, ready: !!message.ready, party: message.party ?? null });
       this.pages.set(message.id, page);
-      if (!page.match && !this.queue.includes(message.id)) this.queue.push(message.id);
+    } else if (message.t === "start") {
+      // A party's leader starts its match: whoever of it is free.
+      const members = [...this.pages].filter(([id, p]) => p.party === message.party && this.free(id)).map(([id]) => id);
+      members.sort((a, b) => (a === message.party ? -1 : b === message.party ? 1 : 0));
+      if (members.length >= 2) this.launch(members.slice(0, this.size), message.party);
     } else if (message.t === "serving") {
       // The server is up: its clients may come.
       const match = this.matches.get(message.match);
@@ -263,14 +305,20 @@ export class Matchmaker {
     }
   }
 
-  /// A page back in the queue, behind everyone already waiting: whoever has
-  /// waited longest plays next.
+  /// A page that may be put in a match: heard, its board's address known,
+  /// and in none.
+  free(id) {
+    const page = this.pages.get(id);
+    return !!page?.address && !page.match;
+  }
+
+  /// A page out of its match, back in the lobby: into the next round if it
+  /// is still ready, after those who were waiting.
   release(id) {
     const page = this.pages.get(id);
-    // A page that has gone is not queued again.
     if (!page) return;
     page.match = null;
-    if (!this.queue.includes(id)) this.queue.push(id);
+    if (page.ready) page.readySince = this.agent.now();
   }
 
   /// A match with one player or none left alive is over.
@@ -282,39 +330,57 @@ export class Matchmaker {
     this.matches.delete(id);
   }
 
+  /// A match of `players`, the first its server.
+  launch(players, party = null) {
+    const id = `m${this.next++}`;
+    const match = { server: players[0], players, alive: new Set(players), launched: false, clientsTold: false, party };
+    this.matches.set(id, match);
+    for (const player of players) this.pages.get(player).match = id;
+    this.round.players = this.round.players.filter((p) => !players.includes(p));
+    this.agent.send({ t: "assign", to: match.server, match: id, role: "server", args: serverArgs(players.length) });
+  }
+
   tick(now) {
     // Pages not heard from are gone; a match whose server went ends.
     for (const [id, page] of this.pages) {
       if (now - page.heard < GONE_MS) continue;
       this.pages.delete(id);
-      this.queue = this.queue.filter((q) => q !== id);
       for (const [matchId, match] of this.matches) {
         match.alive.delete(id);
         if (match.server === id) match.alive.clear();
         this.settle(matchId);
       }
     }
-    // Quad off: the longest-waiting pages whose boards have addresses.
-    const ready = this.queue.filter((id) => this.pages.get(id)?.address);
-    if (ready.length >= this.size) {
-      const players = ready.slice(0, this.size);
-      const id = `m${this.next++}`;
-      this.queue = this.queue.filter((q) => !players.includes(q));
-      const match = { server: players[0], players, alive: new Set(players), launched: false, clientsTold: false };
-      this.matches.set(id, match);
-      for (const player of players) this.pages.get(player).match = id;
-      this.agent.send({ t: "assign", to: match.server, match: id, role: "server", args: serverArgs(this.size) });
+    // The open round: ready players not in a party, longest ready first.
+    const open = (id) => this.free(id) && this.pages.get(id).ready && !this.pages.get(id).party;
+    this.round.players = this.round.players.filter(open);
+    const waiting = [...this.pages].filter(([id]) => open(id) && !this.round.players.includes(id)).sort(([, a], [, b]) => a.readySince - b.readySince);
+    for (const [id] of waiting) {
+      if (this.round.players.length >= this.size) break;
+      this.round.players.push(id);
+    }
+    if (this.round.players.length < 2) this.round.since = null;
+    else this.round.since ??= now;
+    if (this.round.players.length >= this.size || (this.round.players.length >= 2 && now - this.round.since >= ROUND_WAIT_MS)) {
+      this.launch([...this.round.players]);
+      this.round = { players: [], since: null };
     }
     if (now - this.toldAt >= EVERY_MS) {
       this.toldAt = now;
+      const name = (id) => this.pages.get(id)?.name ?? id.slice(0, 8);
+      const parties = new Map();
+      for (const [id, page] of this.pages) if (page.party) parties.set(page.party, [...(parties.get(page.party) ?? []), { id, name: page.name, free: this.free(id) }]);
       this.agent.send({
         t: "lobby",
         size: this.size,
-        queue: this.queue.map((id) => ({ id, name: this.pages.get(id)?.name ?? id.slice(0, 8) })),
+        here: [...this.pages].map(([id, p]) => ({ id, name: p.name, ready: p.ready, party: p.party, playing: !!p.match })),
+        round: { players: this.round.players.map((id) => ({ id, name: name(id) })), startsIn: this.round.since === null ? null : Math.max(0, ROUND_WAIT_MS - (now - this.round.since)) },
+        parties: [...parties].map(([leader, members]) => ({ leader, name: name(leader), members })),
         matches: [...this.matches].map(([id, m]) => ({
           id,
           launched: m.launched,
-          players: m.players.map((p) => ({ id: p, name: this.pages.get(p)?.name ?? p.slice(0, 8), alive: m.alive.has(p), server: p === m.server })),
+          party: m.party,
+          players: m.players.map((p) => ({ id: p, name: name(p), alive: m.alive.has(p), server: p === m.server })),
         })),
       });
     }

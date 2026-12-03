@@ -60,6 +60,8 @@ for (let i = 0; i < count; i++) {
     bench,
     host: i === 0,
     size,
+    // Everyone ready: the open rounds are what this exercises.
+    ready: true,
     serial: () => container.value("board").serial ?? "",
     onState: (state) => {
       const now = `${state.state}${state.match ? ` ${state.match.id} ${state.match.role}` : ""}`;
