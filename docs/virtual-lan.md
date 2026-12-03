@@ -109,3 +109,17 @@ lobby, so it stays open while people play.
 
 `node web/lan-browser-test.mjs lobby demo/doom.parts.json --root site --play`
 plays a built site's lobby in three headless Chrome tabs.
+
+## Releases
+
+`tools/site/release.sh ../hubris-doom-net <tag>` builds the site and
+publishes it as a GitHub release of the fork. The release has three assets:
+
+- the site, as a tarball;
+- the whole module, for a bucket;
+- their checksums.
+
+Its notes name the exact zaqaru and Hubris commits. The script refuses to
+run on changes that aren't committed and pushed. A release's site has no
+relay compiled in: whoever deploys it names theirs in `web/site.json`, which
+the page reads at load, along with where the module is.

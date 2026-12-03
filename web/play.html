@@ -29,7 +29,10 @@
 <script>
   // The player's page is the debugger's, in play mode, on the Doom module:
   // see web/app.js for the parameters.
-  const MODULE = "demo/doom.parts.json";
+  // site.json, beside this page, may say where the module is (build-site.sh
+  // writes it; whoever deploys may change it).
+  let MODULE = "demo/doom.parts.json";
+  fetch("site.json").then((r) => (r.ok ? r.json() : {})).then((site) => (MODULE = site?.module ?? MODULE)).catch(() => {});
   document.getElementById("host").onclick = () => {
     const name = document.getElementById("name").value.trim().replace(/[^\w-]/g, "").slice(0, 16);
     const page = new URL("./", location.href);

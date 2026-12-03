@@ -78,7 +78,9 @@ else
   printf '{"size":%s,"parts":[%s]}\n' "$size" "$parts" > "$site/web/demo/doom.parts.json"
   module=demo/doom.parts.json
 fi
-sed -i.bak "s#^  const MODULE = .*#  const MODULE = \"$module\";#" "$site/web/play.html" && rm "$site/web/play.html.bak"
+# What the site says of itself: its relay and its module. Whoever deploys a
+# release may edit it rather than build again.
+printf '{"relay":%s,"module":"%s"}\n' "$( [ -n "${ZAQARU_RELAY:-}" ] && printf '"%s"' "$ZAQARU_RELAY" || printf null)" "$module" > "$site/web/site.json"
 # The site's front door is the play page.
 printf '<!doctype html><meta http-equiv="refresh" content="0; url=web/play.html"><a href="web/play.html">play</a>\n' > "$site/index.html"
 # Modules are big and never change under a name: cache them; the page not.
@@ -87,6 +89,8 @@ cat > "$site/_headers" <<'EOF'
   Cache-Control: public, max-age=31536000, immutable
 /web/lan-iroh/*
   Cache-Control: public, max-age=3600
+/web/site.json
+  Cache-Control: no-cache
 EOF
 echo "build-site: done: $(du -sh "$site" | cut -f1) in $site; the largest file is $(find "$site" -type f -exec wc -c {} + | sort -n | tail -2 | head -1 | awk '{print $1}') bytes"
 echo "build-site: deploy with: npx wrangler pages deploy $site --project-name <name>"

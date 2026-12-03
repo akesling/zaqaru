@@ -2371,7 +2371,7 @@ async function loadFiles(moduleFile, tapeFile, snapshotFile, every) {
   const snapshot = snapshotFile ? await snapshotFile.arrayBuffer() : null;
   const publish = $("publish").value.split(",").map((s) => Number(s.trim())).filter(Boolean);
   const budget = Number($("budget").value) / 100;
-  worker.postMessage({ type: "load", module, tape, snapshot, checkpointEvery: every, budget, publish, lan: params.get("lan"), relay: params.get("relay"), lobby: params.get("lobby") ? { join: params.get("lobby"), name: params.get("name"), size: Number(params.get("quad")) || 4, party: params.get("party") } : null, demo: webDemo ? { ...webDemo, origin: location.origin, prefix: `/web/virtual/${demoName}/` } : null }, [module, tape, snapshot].filter(Boolean));
+  worker.postMessage({ type: "load", module, tape, snapshot, checkpointEvery: every, budget, publish, lan: params.get("lan"), relay: params.get("relay") ?? site.relay ?? null, lobby: params.get("lobby") ? { join: params.get("lobby"), name: params.get("name"), size: Number(params.get("quad")) || 4, party: params.get("party") } : null, demo: webDemo ? { ...webDemo, origin: location.origin, prefix: `/web/virtual/${demoName}/` } : null }, [module, tape, snapshot].filter(Boolean));
 }
 $("load").onclick = () => {
   const module = $("module").files[0];
@@ -2570,6 +2570,15 @@ window.addEventListener("message", (event) => {
     if (!playing && finished === null) $("play").click();
   }
 });
+/// What a deployed site says of itself, in `site.json` beside the page (see
+/// tools/site/build-site.sh): the relay its pages use, which whoever
+/// deploys it can change without a build. Absent, nothing.
+let site = {};
+const siteSettings = fetch("site.json")
+  .then((r) => (r.ok ? r.json() : {}))
+  .catch(() => ({}))
+  .then((settings) => (site = settings ?? {}));
+
 /// A module by URL, or, from a `.parts.json` manifest, the parts it lists
 /// joined: how a module larger than a host's largest file is served (see
 /// tools/site/build-site.sh). The parts' URLs are relative to the manifest.
@@ -2589,7 +2598,7 @@ if (params.get("module")) {
   $("every").value = every;
   if (params.get("budget")) $("budget").value = params.get("budget");
   const fetchOptional = (name) => (params.get(name) ? fetch(params.get(name)).then((r) => (r.ok ? r.blob() : Promise.reject(`${params.get(name)}: ${r.status}`))) : Promise.resolve(null));
-  Promise.all([fetchModule(params.get("module")), fetchOptional("tape"), fetchOptional("snapshot")])
+  Promise.all([fetchModule(params.get("module")), fetchOptional("tape"), fetchOptional("snapshot"), siteSettings])
     .then(([m, t, s]) => loadFiles(m, t, s, every))
     .catch((why) => ($("status").textContent = String(why)));
 }
