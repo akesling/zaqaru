@@ -220,7 +220,9 @@ async function load({ module: moduleBytes, tape: tapeBytes, snapshot: snapshotBy
   // since the board takes its UID from it, which is made of this page's
   // node id, so that every page's board has a MAC of its own.
   // A lobby is on a LAN: the hosting page's, or the one its ticket names.
-  const lan = lanAsked || lobbyAsked?.join ? await joinLan(lobbyAsked?.join ?? lanAsked, relay) : null;
+  // A LAN of pages joined by ticket (&lan), or a lobby's: this page's own
+  // switch, which each match it plays links to its server's page.
+  const lan = lanAsked ? await joinLan(lanAsked, relay) : lobbyAsked ? await lobbyLan(relay) : null;
   const lanPort = lan?.port ?? null;
   const bench = lobbyAsked ? new (await import("./lobby.js")).BenchPort({ onLine: () => wake() }) : null;
   if (snapshotBytes) {
@@ -540,17 +542,60 @@ async function joinLan(asked, relay = null) {
 /// This page's agent in the lobby (see lobby.js), beside the live board: it
 /// hears the board's game through the container's server, and tells the
 /// page how the lobby stands.
+/// A lobby's LAN: this page's node and switch, with its board's port on
+/// it, and every link another page dials (a match this page serves) put on
+/// it as it comes.
+async function lobbyLan(relay) {
+  const [{ Hub, LanPort, uidOf }, { createNode, IrohLink }] = await Promise.all([import("./lan.js"), import("./lan-iroh.js")]);
+  postMessage({ type: "lan", state: "connecting to a relay" });
+  const node = await createNode(relay);
+  const hub = new Hub();
+  const port = new LanPort(uidOf(node.id()), hub, { onFrame: () => wake() });
+  (async () => {
+    for (;;) {
+      try {
+        hub.attach(new IrohLink(await node.accept()));
+      } catch {
+        return;
+      }
+    }
+  })();
+  return { port, hub, node, IrohLink };
+}
+
 let lobbyAgent = null; // this page's agent in the lobby, if it is in one
-async function startLobby({ join, name, size, party }, { hub, port, node }, bench) {
+/// This page in the lobby (see lobby.js): everyone who opened the page in
+/// the same space, met over iroh gossip, with no host. The agent hears the
+/// board's game through the container's server, links this page's LAN to a
+/// match's server when it plays one, and tells the page how things stand.
+async function startLobby({ space, name, size, party }, { hub, port, node, IrohLink }, bench) {
   const { LobbyAgent } = await import("./lobby.js");
+  postMessage({ type: "lan", state: "finding the lobby" });
+  const lobby = await node.joinLobby(space || "doom");
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
   const agent = (lobbyAgent = new LobbyAgent({
     id: node.id(),
     name: name || `player-${node.id().slice(0, 4)}`,
-    hub,
+    space: { broadcast: (message) => lobby.broadcast(encoder.encode(JSON.stringify(message))) },
+    // A match's LAN: a link to its server's page, until the match is over.
+    link: (to) => {
+      let link = null;
+      let parted = false;
+      node.dial(to).then((handle) => {
+        link = new IrohLink(handle);
+        if (parted) link.close();
+        else hub.attach(link);
+      }, (why) => postMessage({ type: "lan", state: `could not reach a match's server: ${why}` }));
+      return () => {
+        parted = true;
+        link?.close();
+      };
+    },
     port,
     bench,
-    host: join === "host",
     size: size || 4,
+    party: party || null,
     serial: () => {
       try {
         return live.value("board").serial ?? "";
@@ -558,9 +603,24 @@ async function startLobby({ join, name, size, party }, { hub, port, node }, benc
         return "";
       }
     },
-    party: party || null,
-    onState: (state) => postMessage({ type: "lobby", ...state }),
+    onState: (state) => postMessage({ type: "lobby", ...state, beacon: lobby.isBeacon?.() ?? false }),
   }));
+  (async () => {
+    for (;;) {
+      let heard;
+      try {
+        heard = await lobby.recv();
+      } catch {
+        return;
+      }
+      try {
+        agent.hear(heard.from, JSON.parse(decoder.decode(heard.bytes)));
+      } catch {
+        // Not a message of ours: someone else's on the topic, or garbled.
+      }
+    }
+  })();
+  postMessage({ type: "lan", state: "in the lobby", id: node.id() });
   setInterval(() => agent.tick(), 500);
 }
 

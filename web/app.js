@@ -2371,7 +2371,7 @@ async function loadFiles(moduleFile, tapeFile, snapshotFile, every) {
   const snapshot = snapshotFile ? await snapshotFile.arrayBuffer() : null;
   const publish = $("publish").value.split(",").map((s) => Number(s.trim())).filter(Boolean);
   const budget = Number($("budget").value) / 100;
-  worker.postMessage({ type: "load", module, tape, snapshot, checkpointEvery: every, budget, publish, lan: params.get("lan"), relay: params.get("relay") ?? site.relay ?? null, lobby: params.get("lobby") ? { join: params.get("lobby"), name: params.get("name"), size: Number(params.get("quad")) || 4, party: params.get("party") } : null, demo: webDemo ? { ...webDemo, origin: location.origin, prefix: `/web/virtual/${demoName}/` } : null }, [module, tape, snapshot].filter(Boolean));
+  worker.postMessage({ type: "load", module, tape, snapshot, checkpointEvery: every, budget, publish, lan: params.get("lan"), relay: params.get("relay") ?? site.relay ?? null, lobby: params.has("lobby") ? { space: params.get("lobby") || "doom", name: params.get("name"), size: Number(params.get("quad")) || 4, party: params.get("party") } : null, demo: webDemo ? { ...webDemo, origin: location.origin, prefix: `/web/virtual/${demoName}/` } : null }, [module, tape, snapshot].filter(Boolean));
 }
 $("load").onclick = () => {
   const module = $("module").files[0];
@@ -2473,11 +2473,21 @@ function showLan({ state, ticket, peers = [] }) {
   $("lan-copy")?.addEventListener("click", () => navigator.clipboard?.writeText(String(invite)));
 }
 
-/// The lobby, as this page's agent last heard it: who this page is and what
-/// its board is doing, the open round, the parties and the matches; and
-/// what the player can do — be ready for the next round, or start a party
-/// and invite people to it, and start its match.
-function showLobby({ id, name, state, match, lobby, ready, party }) {
+/// An iroh id, as the lobby shows one: its first eight characters, which
+/// a click opens to the whole and closes again — kept open across the
+/// panel's redrawing.
+const keysOpen = new Set();
+function keyId(id) {
+  const esc = (s) => String(s).replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
+  const shown = keysOpen.has(id) ? id : `${id.slice(0, 8)}…`;
+  return `<code class="key" data-act="key" data-full="${esc(id)}" title="${esc(id)} — click to show it whole" style="cursor:pointer;opacity:.75;word-break:break-all">${esc(shown)}</code>`;
+}
+
+/// The lobby, as this page's agent sees it: who this player is, and their
+/// key; everyone in the space, each with their key; the matches being
+/// played; and what this player can do — be ready for the next round, or
+/// start a party and invite people to it, and start its match.
+function showLobby({ id, name, state, match, ready, party, size, everyone = [], matches = [], beacon }) {
   let panel = $("lobby-panel");
   if (!panel) {
     panel = document.createElement("div");
@@ -2491,34 +2501,36 @@ function showLobby({ id, name, state, match, lobby, ready, party }) {
       else if (act === "leave") worker.postMessage({ type: "lobby-leave" });
       else if (act === "play") worker.postMessage({ type: "lobby-play" });
       else if (act === "copy") navigator.clipboard?.writeText(event.target.dataset.link);
+      else if (act === "key") {
+        const id = event.target.dataset.full;
+        if (!keysOpen.delete(id)) keysOpen.add(id);
+        for (const key of panel.querySelectorAll(`[data-full="${CSS.escape(id)}"]`)) key.textContent = keysOpen.has(id) ? id : `${id.slice(0, 8)}…`;
+      }
     });
   }
   const esc = (t) => String(t).replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
-  const doing = { waiting: "in the lobby", assigned: "joining a match", serving: "serving a match", playing: "playing", dead: "dead: watching the rest", out: "out" }[state] ?? state;
-  const who = (p) => `${p.alive === false ? "<s>" : ""}${esc(p.name)}${p.server ? "*" : ""}${p.alive === false ? "</s>" : ""}`;
-  const lines = [`<b>LOBBY</b> ${esc(name)} — ${doing}${match ? ` in ${esc(match.id)} as ${match.role}` : ""}`];
-  const mine = lobby?.parties?.find((p) => p.leader === party);
+  const doing = { idle: "in the lobby", committed: "joining a match", assigned: "joining a match", serving: "serving a match", playing: "playing", dead: "dead: watching the rest" }[state] ?? state;
+  const status = (p) => (p.match ? (p.state === "dead" ? "dead" : "playing") : p.party ? (p.party === p.id ? "party leader" : "in a party") : p.ready ? "ready" : "here");
+  const lines = [`<b>LOBBY</b> you are ${esc(name)} ${keyId(id)} — ${doing}${match ? ` in ${esc(match.id)} as ${match.role}` : ""}${beacon ? " · this page is the lobby's meeting point" : ""}`];
   if (party) {
     const invite = new URL(location.href);
-    if (lanTicket) invite.searchParams.set("lobby", lanTicket);
     invite.searchParams.set("party", party);
     invite.searchParams.delete("name");
+    const members = everyone.filter((p) => p.party === party);
     const leading = party === id;
-    lines.push(`party of ${esc(mine?.name ?? "…")}: ${(mine?.members ?? []).map(who).join(" · ") || "…"} — <a href="${esc(invite)}" target="_blank" rel="noopener">invite link</a> <button type="button" data-act="copy" data-link="${esc(invite)}">copy</button>${leading ? ` <button type="button" data-act="play" ${(mine?.members?.filter((m) => m.free).length ?? 0) < 2 ? "disabled" : ""}>start match</button>` : ""} <button type="button" data-act="leave">leave party</button>`);
+    lines.push(`party: ${members.map((p) => esc(p.name)).join(" · ")} — <a href="${esc(invite)}" target="_blank" rel="noopener">invite link</a> <button type="button" data-act="copy" data-link="${esc(invite)}">copy</button>${leading ? ` <button type="button" data-act="play" ${members.filter((p) => !p.match).length < 2 ? "disabled" : ""}>start match</button>` : ""} <button type="button" data-act="leave">leave party</button>`);
   } else {
-    lines.push(`<label><input type="checkbox" data-act="ready" ${ready ? "checked" : ""}> ready for the next round</label> · or <button type="button" data-act="party">start a party</button>`);
+    lines.push(`<label><input type="checkbox" data-act="ready" ${ready ? "checked" : ""}> ready for the next round (up to ${size} a match)</label> · or <button type="button" data-act="party">start a party</button>`);
   }
-  const round = lobby?.round;
-  if (round) lines.push(`next round (up to ${lobby.size}): ${round.players.map(who).join(" · ") || "nobody ready"}${round.startsIn !== null ? ` — starts in ${Math.ceil(round.startsIn / 1000)} s, or when full` : ""}`);
-  for (const m of lobby?.matches ?? []) lines.push(`${esc(m.id)}${m.launched ? "" : " (starting)"}${m.party ? " (party)" : ""}: ${m.players.map(who).join(" · ")}`);
-  const others = (lobby?.here ?? []).filter((p) => !p.ready && !p.party && !p.playing).map((p) => esc(p.name));
-  if (others.length) lines.push(`here: ${others.join(", ")}`);
+  for (const m of matches) lines.push(`match ${esc(m.id)}: ${m.players.map((p) => `${p.state === "dead" ? "<s>" : ""}${esc(p.name)}${p.state === "dead" ? "</s>" : ""}`).join(" · ")}`);
+  lines.push(`<details open><summary>everyone here (${everyone.length})</summary>${everyone.map((p) => `<div>${esc(p.name)}${p.me ? " (you)" : ""} ${keyId(p.id)} <span style="opacity:.7">${status(p)}</span></div>`).join("")}</details>`);
   panel.innerHTML = lines.map((l) => `<div>${l}</div>`).join("");
 }
 
-// `&lobby=host` makes this page the lobby's matchmaker and its LAN's host;
-// `&lobby=TICKET` joins one; `&name=` names the player, `&quad=N` sets the
-// most players a match (4), and `&party=ID` joins that player's party.
+// `&lobby` puts this page in the lobby with everyone else who opened it,
+// peer to peer (`&lobby=NAME`, a lobby of that name); `&name=` names the
+// player, `&quad=N` sets the most players a match (4), and `&party=ID`
+// joins that player's party.
 // `&lan=host` puts a live board's Ethernet on a LAN this page hosts over
 // iroh, and `&lan=TICKET` joins the one a page hosting it shows the ticket of.
 // `?module=…&tape=…` replays from URLs on the same origin; `?module=…&live=8080`

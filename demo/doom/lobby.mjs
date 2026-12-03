@@ -15,10 +15,9 @@ import { Container, Edge, KIND, standardMounts } from "../../web/zaqaru.js";
 import { Hub, LanPort, uidOf } from "../../web/lan.js";
 import { BenchPort, LobbyAgent } from "../../web/lobby.js";
 
-const iroh = process.argv.includes("--iroh");
-const [modulePath, asked, sized, long] = process.argv.slice(2).filter((a) => a !== "--iroh");
+const [modulePath, asked, sized, long] = process.argv.slice(2);
 if (!modulePath) {
-  console.error("usage: node demo/doom/lobby.mjs <doom.wasm> [pages] [size] [seconds] [--iroh]");
+  console.error("usage: node demo/doom/lobby.mjs <doom.wasm> [pages] [size] [seconds]");
   process.exit(2);
 }
 const count = Number(asked ?? 3);
@@ -26,39 +25,41 @@ const size = Number(sized ?? 2);
 const seconds = Number(long ?? 240);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// The lobby's gossip, and its links, in memory: every page hears every
+// other's broadcasts; a page linking to another puts a link on each one's
+// hub that hands frames across.
 const module = await WebAssembly.compile(readFileSync(modulePath));
-const hubs = Array.from({ length: iroh ? count : 1 }, () => new Hub());
-const ids = Array.from({ length: count }, (_, i) => `page-${i}`);
-if (iroh) {
-  const { createNode, IrohLink } = await import("../../web/lan-iroh.js");
-  const nodes = await Promise.all(hubs.map(() => createNode()));
-  for (let i = 0; i < count; i++) ids[i] = nodes[i].id();
-  for (let i = 1; i < count; i++) {
-    const [dialled, accepted] = await Promise.all([nodes[i].dial(nodes[0].ticket()), nodes[0].accept()]);
-    hubs[i].attach(new IrohLink(dialled));
-    hubs[0].attach(new IrohLink(accepted));
-  }
-  console.error(`lobby: ${count} pages joined over iroh`);
-}
-
 const names = ["ann", "bob", "cy", "dee", "eve", "fay", "gus", "hal"];
 const events = [];
+const began = performance.now();
 const pages = [];
+const byId = new Map();
+const pair = (a, b) => {
+  const one = { deliver: (frame) => b.hub.send(two, frame), close: () => (a.hub.detach(one), b.hub.detach(two)) };
+  const two = { deliver: (frame) => a.hub.send(one, frame) };
+  a.hub.attach(one);
+  b.hub.attach(two);
+  return one;
+};
 for (let i = 0; i < count; i++) {
-  const hub = hubs[iroh ? i : 0];
-  const port = new LanPort(uidOf(ids[i]), hub);
+  const id = `${String(i).padStart(2, "0")}${names[i] ?? `p${i}`}-page`;
+  const hub = new Hub();
+  const port = new LanPort(uidOf(id), hub);
   const bench = new BenchPort();
   const mounts = standardMounts({ seed: null, edge: new Edge([80]), lan: port, bench });
   const container = await Container.instantiate(module, mounts);
   container.step(0);
-  const page = { name: names[i] ?? `p${i}`, container, retired: 0, last: null };
+  const page = { id, name: names[i] ?? `p${i}`, hub, container, retired: 0, last: null };
   page.agent = new LobbyAgent({
-    id: ids[i],
+    id,
     name: page.name,
-    hub,
+    space: { broadcast: (message) => { for (const other of pages) if (other !== page) other.agent.hear(id, structuredClone(message)); } },
+    link: (to) => {
+      const link = pair(page, byId.get(to));
+      return () => link.close();
+    },
     port,
     bench,
-    host: i === 0,
     size,
     // Everyone ready: the open rounds are what this exercises.
     ready: true,
@@ -73,9 +74,9 @@ for (let i = 0; i < count; i++) {
     },
   });
   pages.push(page);
+  byId.set(id, page);
 }
 
-const began = performance.now();
 let ticked = 0;
 let lobby = null;
 while (performance.now() - began < seconds * 1000) {
@@ -93,10 +94,10 @@ while (performance.now() - began < seconds * 1000) {
   await (wait > 0 ? sleep(wait) : new Promise(setImmediate));
   if (performance.now() - ticked >= 500) {
     ticked = performance.now();
-    const now = JSON.stringify([pages[0].agent.lobby?.queue ?? [], pages[0].agent.lobby?.matches ?? []]);
+    const now = JSON.stringify(pages[0].agent.view().matches.map((m) => [m.id, m.players.map((p) => `${p.name}${p.state === "dead" ? "†" : ""}`)]));
     if (now !== lobby) {
       lobby = now;
-      console.log(`[${((performance.now() - began) / 1000).toFixed(0).padStart(3)} s] lobby: queue ${(pages[0].agent.lobby?.queue ?? []).map((q) => q.name).join(",") || "-"}; ${JSON.parse(now)[1].map((m) => `${m.id}${m.launched ? "" : "?"} ${m.players.map((p) => `${p.name}${p.server ? "*" : ""}${p.alive ? "" : "†"}`).join(" ")}`).join(" | ") || "no matches"}`);
+      console.log(`[${((performance.now() - began) / 1000).toFixed(0).padStart(3)} s] lobby: ${JSON.parse(now).map(([id, players]) => `${id} ${players.join(" ")}`).join(" | ") || "no matches"}`);
     }
   }
 }
@@ -104,7 +105,7 @@ while (performance.now() - began < seconds * 1000) {
 const matches = new Set(events.filter((e) => e.match).map((e) => e.match.id));
 const launched = events.filter((e) => e.state === "playing").map((e) => e.match?.id);
 const died = events.filter((e) => e.state === "dead");
-const back = events.filter((e, i) => e.state === "waiting" && events.slice(0, i).some((d) => d.page === e.page && d.match));
+const back = events.filter((e, i) => e.state === "idle" && events.slice(0, i).some((d) => d.page === e.page && d.match));
 const again = events.some((e) => e.match && back.some((b) => b.page === e.page && b.at < e.at));
 console.error(`lobby: ${matches.size} matches made, ${new Set(launched).size} launched, ${died.length} deaths, ${back.length} returns to the queue, ${again ? "a returned player was matched again" : "nobody matched twice"}`);
 process.exit(new Set(launched).size >= 1 && back.length >= 1 && again ? 0 : 1);

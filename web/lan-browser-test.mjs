@@ -119,31 +119,31 @@ async function until(what, test, limit) {
 const firstModule = modules[0];
 const secondModule = modules[1] ?? modules[0];
 if (scenario === "lobby") {
-  // Pages in a lobby, all on the same firmware: the first hosts it, the
-  // rest join from its invite link. In matches of `--quad` (2), with three
-  // pages one always waits; the lobby has to make matches, launch them,
-  // and take players back to the queue and into later matches.
+  // Pages in a lobby, peer to peer, on the same firmware: each opens the
+  // page with a name and nothing else, in a lobby of this run's own. In
+  // matches of `--quad` (2), with three pages one always waits; the lobby
+  // has to make matches, launch them, and take players back to the lobby
+  // and into later matches.
   const pages = Number(option("pages", 3));
   const quad = Number(option("quad", 2));
+  const space = `test-${process.pid}-${Date.now()}`;
   const names = ["ann", "bob", "cy", "dee", "eve"];
-  const lobbyPage = (join, name) => `${origin}/web/?module=${encodeURIComponent(firstModule)}&live=80&terminal=80&lobby=${encodeURIComponent(join)}&name=${name}&quad=${quad}${args.includes("--play") ? "&play" : ""}`;
-  const tabs = [await tab(lobbyPage("host", names[0]))];
-  const invite = await until("an invite link", () => tabs[0].evaluate(`document.querySelector("#lan-bar a")?.href ?? null`), 60_000);
-  check("the first page hosts a lobby and shows an invite link", invite !== null, consoleLines.join("\n"));
-  if (!invite) finish();
-  const ticket = new URL(invite).searchParams.get("lobby");
-  for (let i = 1; i < pages; i++) tabs.push(await tab(lobbyPage(ticket, names[i])));
+  const lobbyPage = (name) => `${origin}/web/?module=${encodeURIComponent(firstModule)}&live=80&terminal=80&lobby=${space}&name=${name}&quad=${quad}${args.includes("--play") ? "&play" : ""}`;
+  const tabs = [];
+  for (let i = 0; i < pages; i++) tabs.push(await tab(lobbyPage(names[i])));
   const panel = (t) => t.evaluate(`document.querySelector("#lobby-panel")?.innerText ?? ""`);
+  const everyone = await until("every page seeing every other", async () => {
+    const texts = await Promise.all(tabs.map(panel));
+    return texts.every((text) => names.slice(0, pages).every((n) => text.includes(n))) ? texts : null;
+  }, 180_000);
+  check("every page sees everyone in the lobby, with no host", everyone !== null, (await Promise.all(tabs.map(panel))).join("\n---\n") + consoleLines.join("\n"));
+  if (!everyone) finish();
+  check("each page shows its own key and everyone's", /you are \w+ [0-9a-f]{8}…/.test(everyone[0]) && (everyone[0].match(/[0-9a-f]{8}…/g) ?? []).length >= pages + 1, everyone[0]);
   // Each player says they are ready, as a click on the panel's box would.
   for (const t of tabs) {
-    await until("the lobby panel", () => t.evaluate(`!!document.querySelector('#lobby-panel [data-act="ready"]')`), 120_000);
+    await until("the lobby panel", () => t.evaluate(`!!document.querySelector('#lobby-panel [data-act="ready"]')`), 60_000);
     await t.evaluate(`document.querySelector('#lobby-panel [data-act="ready"]').click()`);
   }
-  const queued = await until("every page in the lobby", async () => {
-    const text = await panel(tabs[0]);
-    return names.slice(0, pages).every((n) => text.includes(n)) ? text : null;
-  }, 120_000);
-  check("the host's lobby lists every page", queued !== null, await panel(tabs[0]));
   // Watch the matches go by, as each page's panel tells them.
   const seen = new Set();
   const playing = new Set();
@@ -151,8 +151,9 @@ if (scenario === "lobby") {
   while (Date.now() - from < seconds * 1000 && seen.size < 3) {
     for (const [i, t] of tabs.entries()) {
       const text = await panel(t);
-      for (const [, id] of text.matchAll(/\b(m\d+)\b/g)) seen.add(id);
-      if (/— playing in (m\d+)/.test(text)) playing.add(`${names[i]} ${text.match(/— playing in (m\d+)/)[1]}`);
+      for (const [, id] of text.matchAll(/match ([0-9a-f]{6}-\d+)/g)) seen.add(id);
+      const mine = text.match(/— playing in (\S+)/);
+      if (mine) playing.add(`${names[i]} ${mine[1]}`);
     }
     await sleep(2000);
   }

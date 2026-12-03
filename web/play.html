@@ -19,12 +19,11 @@
 <main>
   <h1>Doom, on a LAN of emulated boards</h1>
   <p>Each player runs Hubris's Doom on an emulated STM32H753, inside an x86-64 Linux container, inside WebAssembly, in this tab. The boards' Ethernet meets over iroh, as if on one switch.</p>
-  <p>Host a lobby, then send its invite link. In the lobby, tick <b>ready</b> to be put in the next round, or start a party and invite people to it. One life each; die, and you're back in the lobby.</p>
+  <p>Pick a name and you're in the lobby with everyone else here, peer to peer: no server, no host. Tick <b>ready</b> to be put in the next round, or start a party and send its link to friends. One life each; die, and you're back in the lobby.</p>
   <div class="row">
     <input id="name" placeholder="your name" maxlength="16" autocomplete="nickname">
-    <button id="host" type="button">Host a lobby</button>
+    <button id="host" type="button">Play</button>
   </div>
-  <p>Joining one? Open the invite link someone sent you.</p>
 </main>
 <script>
   // The player's page is the debugger's, in play mode, on the Doom module:
@@ -33,10 +32,13 @@
   // writes it; whoever deploys may change it).
   let MODULE = "demo/doom.parts.json";
   fetch("site.json").then((r) => (r.ok ? r.json() : {})).then((site) => (MODULE = site?.module ?? MODULE)).catch(() => {});
+  document.getElementById("name").onkeydown = (event) => event.key === "Enter" && document.getElementById("host").click();
   document.getElementById("host").onclick = () => {
     const name = document.getElementById("name").value.trim().replace(/[^\w-]/g, "").slice(0, 16);
     const page = new URL("./", location.href);
-    for (const [key, value] of Object.entries({ module: MODULE, live: "80", terminal: "80", lobby: "host", quad: "4", play: "" })) page.searchParams.set(key, value);
+    // The lobby everyone is in, or the one this page's own ?lobby= names.
+    const lobby = new URLSearchParams(location.search).get("lobby") ?? "";
+    for (const [key, value] of Object.entries({ module: MODULE, live: "80", terminal: "80", lobby, quad: "4", play: "" })) page.searchParams.set(key, value);
     if (name) page.searchParams.set("name", name);
     location.href = page;
   };

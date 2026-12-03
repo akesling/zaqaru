@@ -1,45 +1,43 @@
-// The lobby: pages whose boards share a LAN (see lan.js) meet there and
-// play one-life deathmatches of up to `size` players — quads, at four. A
-// player gets into a match one of two ways:
+// The lobby: everyone who opens the page is in one space with everyone else,
+// peer to peer, and plays one-life deathmatches of up to `size` players —
+// quads, at four. There is no host and no matchmaker: every page runs the
+// same agent, gossiping what it is and what it wants (see lan-iroh.js,
+// `joinLobby`), and the matches come of what they say.
 //
-// - Ready: a flag any player can set. Ready players fill the next open
-//   round, which starts when it is full, or ROUND_WAIT after it has two.
-//   A ready player who dies is back in the next round at once.
-// - A party: a player starts one and shares its invite; those who join
-//   play together when its leader starts a match, and are a party again
-//   after it.
+// A player gets into a match one of two ways:
 //
-// A player who dies leaves the match; a match ends when one player is left
-// alive, and everyone in it is back in the lobby.
+// - Ready: a flag any player can set. Of the ready players not in a match,
+//   the one ready longest proposes the next round to those after it, as
+//   many as a match takes; it starts when full, or ROUND_WAIT after it has
+//   two. A ready player who dies is back in the next round at once.
+// - A party: a player starts one and shares its link; those who join play
+//   together when its leader starts a match, and are a party again after.
 //
-// Each page has an agent: a node on the LAN of its own, speaking to the
-// other agents in Ethernet frames of their own type (LOBBY_TYPE), which the
-// boards never see. One page's agent is also the matchmaker (`host`). It
-// keeps the queue and the matches, and tells each page's agent what its
-// board is to be. An agent tells its board through the bench (BenchPort):
-// `args …` puts a command line for the game on the board's NOR and resets
-// it, so the board boots as the match's server or as one of its clients,
-// or with no arguments, as a single-player game while it waits. Those lines
-// are store answers, so a page's recording keeps them like the frames.
+// The proposer of a match serves it. Those it named accept if they are free;
+// with two or more, it says go, and its page's board boots as the game's
+// server. Once that is up, it says where, and the others' pages link their
+// boards' LAN to its page, one iroh link each, and boot as its clients. A
+// player who dies leaves the match; a match ends when one is left alive.
 //
-// What an agent hears of its board is the game's serial line, through the
-// container's server (`board`): the firmware prints `doom: address …` at
-// boot, and then `doom: waiting`, `doom: launched`, `doom: dead`,
-// `doom: left` and `doom: disconnected`. The address may also come from the
-// board's own frames on the LAN.
-
-import { LOBBY_TYPE } from "./lan.js";
+// An agent tells its board through the bench (BenchPort): `args …` puts a
+// command line for the game on the board's NOR and resets it. What it hears
+// of its board is the game's serial line: `doom: address …` at boot, then
+// `doom: waiting`, `doom: launched`, `doom: dead`, `doom: left` and
+// `doom: disconnected`.
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
-const BROADCAST = new Uint8Array([0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
 
-/// How long a page may go unheard before the matchmaker forgets it.
+/// How long a peer may go unheard before it is taken to have gone.
 const GONE_MS = 15_000;
+/// How often an agent says what it is.
+const EVERY_MS = 2_000;
 /// How long an open round with two or more players waits for more.
 export const ROUND_WAIT_MS = 20_000;
-/// How often an agent says it is here, and the matchmaker what stands.
-const EVERY_MS = 2_000;
+/// How long a proposer waits for answers, and a player committed to a
+/// proposal for it to go ahead.
+const ANSWER_MS = 4_000;
+const COMMITTED_MS = 10_000;
 
 /// The bench's command lines from the host, as `services/bench` answers
 /// them (see crates/kernel/src/paths.rs): `rx` is the next line, or absent.
@@ -72,12 +70,6 @@ export class BenchPort {
 export const serverArgs = (size) => `-server -deathmatch -nodes ${size} -warp 1 7 -onelife`;
 export const clientArgs = (server) => `-connect ${server} -onelife`;
 
-function macOf(id) {
-  let h = 0x811c9dc5;
-  for (const b of encoder.encode(id)) h = Math.imul(h ^ b, 0x01000193) >>> 0;
-  return new Uint8Array([0x02, 0x4c, 0x42, h >>> 16 & 0xff, h >>> 8 & 0xff, h & 0xff]);
-}
-
 /// A board's link-local address, from a frame it sent: an IPv6 packet from
 /// fe80::/10, not from one of the hosts beside the boards (02:00:5a:…).
 export function boardAddress(frame) {
@@ -87,7 +79,6 @@ export function boardAddress(frame) {
   if (source[0] !== 0xfe || (source[1] & 0xc0) !== 0x80) return null;
   const words = [];
   for (let i = 0; i < 16; i += 2) words.push(((source[i] << 8) | source[i + 1]).toString(16));
-  // The longest run of zero words, as one `::`.
   let best = [-1, 0];
   for (let i = 0; i < 8; ) {
     if (words[i] !== "0") { i++; continue; }
@@ -101,130 +92,32 @@ export function boardAddress(frame) {
 }
 
 export class LobbyAgent {
-  /// `id`: this page's name on the LAN (its iroh endpoint id); `name`: the
-  /// player's; `hub`: the page's hub; `port`: its board's LanPort; `bench`:
-  /// its BenchPort; `serial()`: the board's serial text so far; `host`:
-  /// whether this page keeps the queue; `size`: players a match.
-  constructor({ id, name, hub, port, bench, serial, host = false, size = 4, ready = false, party = null, onState = null, now = () => Date.now() }) {
-    Object.assign(this, { id, name, port, bench, serial, size, onState, now, ready, party });
-    this.mac = macOf(id);
-    this.hub = null;
-    hub.attach(this);
+  /// `id`: this page's iroh endpoint id; `name`: the player's; `space`:
+  /// the lobby's gossip, `{ broadcast(message) }`, whose messages are given
+  /// to `hear(from, message)`; `link(endpoint)`: joins this page's LAN to
+  /// that page's, answering a function that parts them again; `port`: the
+  /// board's LanPort; `bench`: its BenchPort; `serial()`: the board's serial
+  /// text so far; `size`: the most players a match.
+  constructor({ id, name, space, link = () => () => {}, port = {}, bench, serial, size = 4, ready = false, party = null, onState = null, now = () => Date.now() }) {
+    Object.assign(this, { id, name, space, link, bench, serial, size, onState, now, party });
+    this.ready = false;
+    this.readySince = null;
+    this.peers = new Map(); // id -> what it last said, and when
     this.address = null; // the board's link-local address, once heard
-    this.state = "waiting"; // waiting | assigned | serving | playing | dead | out
-    this.match = null; // { id, role, server }
-    this.seen = ""; // the end of the serial text last read, to find where new text begins
+    this.state = "idle"; // idle | committed | assigned | serving | playing | dead
+    this.match = null; // { id, role, server, players, alive (served), unlink }
+    this.proposal = null; // this agent's own, while it waits for answers
+    this.commitment = null; // { match, server, at }: a proposal accepted
+    this.next = 1;
+    this.seen = ""; // the end of the serial text last read
     this.saidAt = -Infinity;
-    this.matchmaker = host ? new Matchmaker(this) : null;
-    this.lobby = null; // the matchmaker's last word on how things stand
+    this.roundSince = null; // since when this agent has had a round of two
     const sent = port.onSent;
     port.onSent = (frame) => {
       sent?.(frame);
       if (!this.address) this.address = boardAddress(frame);
     };
-  }
-
-  // ---- the LAN ----
-
-  /// A frame from the hub: a lobby message for this agent or for everyone.
-  deliver(frame) {
-    if (frame.length < 15 || frame[12] !== LOBBY_TYPE >> 8 || frame[13] !== (LOBBY_TYPE & 0xff)) return;
-    let message;
-    try {
-      message = JSON.parse(decoder.decode(frame.subarray(14)));
-    } catch {
-      return;
-    }
-    if (message.to && message.to !== this.id) return;
-    this.matchmaker?.hear(message);
-    this.hear(message);
-  }
-  send(message) {
-    const body = encoder.encode(JSON.stringify(message));
-    const frame = new Uint8Array(14 + body.length);
-    frame.set(BROADCAST, 0);
-    frame.set(this.mac, 6);
-    frame[12] = LOBBY_TYPE >> 8;
-    frame[13] = LOBBY_TYPE & 0xff;
-    frame.set(body, 14);
-    // The matchmaker is beside this agent, not across the hub; and what
-    // it says may be for this agent too.
-    this.matchmaker?.hear(message);
-    if (this.matchmaker && (!message.to || message.to === this.id)) this.hear(message);
-    this.hub?.send(this, frame);
-  }
-
-  // ---- what the matchmaker says ----
-
-  hear(message) {
-    if (message.t === "assign" && message.to === this.id) {
-      this.match = { id: message.match, role: message.role, server: message.server ?? null };
-      this.state = "assigned";
-      this.bench.tell(`args ${message.args}`);
-      this.seen = this.tail(this.serial());
-    } else if (message.t === "end" && this.match?.id === message.match) {
-      this.leave();
-    } else if (message.t === "lobby") {
-      this.lobby = message;
-    }
-    this.told();
-  }
-
-  /// Back to the queue: the board to a game of its own while it waits.
-  leave() {
-    this.match = null;
-    this.state = "waiting";
-    this.bench.tell("args");
-    this.seen = this.tail(this.serial());
-    this.say();
-  }
-
-  // ---- what the board says ----
-
-  /// Called every so often by whoever runs the container.
-  tick() {
-    const now = this.now();
-    // The board serves only the latest of its serial line, so what is new
-    // is what follows the end of what was read last.
-    const text = this.serial();
-    const at = this.seen ? text.lastIndexOf(this.seen) : -1;
-    const fresh = at >= 0 ? text.slice(at + this.seen.length) : this.seen ? text : text;
-    this.seen = this.tail(text);
-    // The board says its address once it has booted; before that, its own
-    // frames may have.
-    for (const [, address] of fresh.matchAll(/doom: address (fe80:[0-9a-f:]+)/g)) this.address = address;
-    for (const [, marker] of fresh.matchAll(/doom: (waiting|launched|dead|left|disconnected)\b/g)) this.marker(marker);
-    if (now - this.saidAt >= EVERY_MS) this.say();
-    this.matchmaker?.tick(now);
-  }
-
-  tail(text) {
-    return text.slice(-200);
-  }
-
-  marker(marker) {
-    if (!this.match) return;
-    const match = this.match.id;
-    if (marker === "waiting" && this.match.role === "server") {
-      this.state = "serving";
-      this.send({ t: "serving", id: this.id, match });
-    } else if (marker === "launched") {
-      this.state = "playing";
-      this.send({ t: "launched", id: this.id, match });
-    } else if (marker === "dead") {
-      this.state = "dead";
-      this.send({ t: "died", id: this.id, match });
-    } else if (marker === "left" || marker === "disconnected") {
-      // A client out of its match: back to the queue at once.
-      this.send({ t: "left", id: this.id, match });
-      this.leave();
-    }
-    this.told();
-  }
-
-  say() {
-    this.saidAt = this.now();
-    this.send({ t: "here", id: this.id, name: this.name, address: this.address, state: this.state, match: this.match?.id ?? null, ready: this.ready, party: this.party });
+    if (ready) this.setReady(true);
   }
 
   // ---- what the player asks for ----
@@ -232,157 +125,209 @@ export class LobbyAgent {
   /// Into the next open round, or out of the rounds.
   setReady(on) {
     this.ready = !!on;
+    this.readySince = this.ready ? (this.readySince ?? this.now()) : null;
     this.say();
-    this.told();
   }
   /// A party of this player's own, which others join by its id.
   startParty() {
-    this.party = this.id;
-    this.ready = false;
-    this.say();
-    this.told();
+    this.joinParty(this.id);
   }
   joinParty(party) {
     this.party = party || null;
-    if (this.party) this.ready = false;
-    this.say();
+    if (this.party) this.setReady(false);
+    else this.say();
+  }
+  /// The party's leader starts its match, with whoever of it is free.
+  play() {
+    if (this.party !== this.id || !this.free()) return;
+    const members = [...this.peers].filter(([, p]) => p.party === this.id && this.peerFree(p)).map(([id]) => id);
+    if (members.length >= 1) this.propose([this.id, ...members.slice(0, this.size - 1)]);
+  }
+
+  // ---- what the lobby says ----
+
+  /// A message from the lobby, from the page `from`.
+  hear(from, message) {
+    const now = this.now();
+    if (from === this.id) return;
+    if (message.t === "here") {
+      this.peers.set(from, { ...message, seen: now });
+    } else if (message.t === "propose" && message.players.includes(this.id)) {
+      const yes = this.free() && !this.commitment && (message.party ? this.party === message.party : this.ready && !this.party);
+      if (yes) this.commitment = { match: message.match, server: from, at: now };
+      this.space.broadcast({ t: yes ? "accept" : "decline", match: message.match, to: from });
+    } else if ((message.t === "accept" || message.t === "decline") && message.to === this.id && this.proposal?.match === message.match) {
+      this.proposal.answered.add(from);
+      if (message.t === "accept") this.proposal.accepted.push(from);
+      if (this.proposal.answered.size === this.proposal.players.length - 1) this.decide();
+    } else if (message.t === "go" && this.commitment?.match === message.match) {
+      this.commitment = null;
+      if (!message.players.includes(this.id)) return this.told();
+      this.match = { id: message.match, role: "client", server: from, players: message.players };
+      this.state = "assigned";
+    } else if (message.t === "cancel" && this.commitment?.match === message.match) {
+      this.commitment = null;
+    } else if (message.t === "serving" && this.match?.id === message.match && this.match.role === "client" && this.state === "assigned") {
+      // The server is up: this board onto its LAN, and into its game.
+      this.match.unlink = this.link(from);
+      this.tell(`args ${clientArgs(message.address)}`);
+    } else if ((message.t === "died" || message.t === "left") && this.match?.role === "server" && this.match.id === message.match) {
+      this.match.alive.delete(from);
+      this.settle();
+    } else if (message.t === "end" && this.match?.id === message.match && this.match.role === "client") {
+      this.leave();
+    }
     this.told();
   }
-  /// The party's leader starts its match, with whoever of it is here.
-  play() {
-    if (this.party !== this.id) return;
-    this.send({ t: "start", party: this.party });
+
+  // ---- this page's board ----
+
+  tell(line) {
+    this.bench.tell(line);
+    this.seen = this.serial().slice(-200);
+  }
+
+  /// Called every so often by whoever runs the container.
+  tick() {
+    const now = this.now();
+    // The board says its address at boot; until then, its frames may have.
+    const text = this.serial();
+    const at = this.seen ? text.lastIndexOf(this.seen) : -1;
+    const fresh = at >= 0 ? text.slice(at + this.seen.length) : text;
+    this.seen = text.slice(-200);
+    for (const [, address] of fresh.matchAll(/doom: address (fe80:[0-9a-f:]+)/g)) this.address = address;
+    for (const [, marker] of fresh.matchAll(/doom: (waiting|launched|dead|left|disconnected)\b/g)) this.marker(marker);
+    // Peers not heard from are gone; a match whose server went is over.
+    for (const [id, peer] of this.peers) {
+      if (now - peer.seen < GONE_MS) continue;
+      this.peers.delete(id);
+      if (this.match?.role === "client" && this.match.server === id) this.leave();
+      if (this.match?.role === "server" && this.match.alive.delete(id)) this.settle();
+    }
+    if (this.commitment && now - this.commitment.at > COMMITTED_MS) this.commitment = null;
+    if (this.proposal && now - this.proposal.at > ANSWER_MS) this.decide();
+    this.round(now);
+    if (now - this.saidAt >= EVERY_MS) this.say();
+    this.told();
+  }
+
+  marker(marker) {
+    if (!this.match) return;
+    const match = this.match.id;
+    if (marker === "waiting" && this.match.role === "server") {
+      this.state = "serving";
+      this.space.broadcast({ t: "serving", match, address: this.address });
+    } else if (marker === "launched") {
+      this.state = "playing";
+    } else if (marker === "dead") {
+      this.state = "dead";
+      if (this.match.role === "server") {
+        this.match.alive.delete(this.id);
+        this.settle();
+      } else this.space.broadcast({ t: "died", match });
+    } else if ((marker === "left" || marker === "disconnected") && this.match.role === "client") {
+      this.space.broadcast({ t: "left", match });
+      this.leave();
+    }
+  }
+
+  // ---- matches ----
+
+  free() {
+    return !!this.address && !this.match && !this.proposal && !this.commitment;
+  }
+  peerFree(peer) {
+    return !!peer.address && !peer.match && peer.state === "idle";
+  }
+
+  /// The open round, as this agent sees it: the ready players not in a
+  /// match or a party, ready longest first. The first of them proposes it.
+  round(now) {
+    if (!this.ready || this.party || !this.free()) {
+      this.roundSince = null;
+      return;
+    }
+    const others = [...this.peers].filter(([, p]) => p.ready && !p.party && this.peerFree(p));
+    const queue = [[this.id, { readySince: this.readySince }], ...others].sort(([a, p], [b, q]) => p.readySince - q.readySince || (a < b ? -1 : 1));
+    if (queue[0][0] !== this.id) {
+      this.roundSince = null;
+      return;
+    }
+    const players = queue.slice(0, this.size).map(([id]) => id);
+    if (players.length < 2) {
+      this.roundSince = null;
+      return;
+    }
+    this.roundSince ??= now;
+    if (players.length >= this.size || now - this.roundSince >= ROUND_WAIT_MS) this.propose(players);
+  }
+
+  propose(players) {
+    const match = `${this.id.slice(0, 6)}-${this.next++}`;
+    this.proposal = { match, players, accepted: [this.id], answered: new Set(), at: this.now() };
+    this.roundSince = null;
+    this.space.broadcast({ t: "propose", match, players, party: this.party === this.id ? this.id : null });
+  }
+
+  /// The proposal's answers are in, or its time is up: a match of whoever
+  /// accepted, if two or more did, served by this page.
+  decide() {
+    const proposal = this.proposal;
+    this.proposal = null;
+    if (proposal.accepted.length < 2) {
+      this.space.broadcast({ t: "cancel", match: proposal.match });
+      return;
+    }
+    this.space.broadcast({ t: "go", match: proposal.match, players: proposal.accepted });
+    this.match = { id: proposal.match, role: "server", server: this.id, players: proposal.accepted, alive: new Set(proposal.accepted) };
+    this.state = "assigned";
+    this.tell(`args ${serverArgs(proposal.accepted.length)}`);
+  }
+
+  /// A served match with one player or none left alive is over.
+  settle() {
+    if (this.match?.role !== "server" || this.match.alive.size > 1) return;
+    this.space.broadcast({ t: "end", match: this.match.id });
+    this.leave();
+  }
+
+  /// Back in the lobby: the board to a game of its own while it waits, and
+  /// into the next round at once if still ready.
+  leave() {
+    this.match?.unlink?.();
+    this.match = null;
+    this.state = "idle";
+    if (this.ready) this.readySince = this.now();
+    this.tell("args");
+    this.say();
+  }
+
+  say() {
+    this.saidAt = this.now();
+    this.space.broadcast({
+      t: "here",
+      name: this.name,
+      address: this.address,
+      ready: this.ready,
+      readySince: this.readySince,
+      party: this.party,
+      state: this.state,
+      match: this.match?.id ?? null,
+    });
+  }
+
+  /// How the lobby stands, as this page sees it, for the page to show.
+  view() {
+    const everyone = [
+      { id: this.id, me: true, name: this.name, ready: this.ready, party: this.party, state: this.state, match: this.match?.id ?? null },
+      ...[...this.peers].map(([id, p]) => ({ id, name: p.name, ready: p.ready, party: p.party, state: p.state, match: p.match })),
+    ];
+    const matches = new Map();
+    for (const p of everyone) if (p.match) matches.set(p.match, [...(matches.get(p.match) ?? []), p]);
+    return { id: this.id, name: this.name, state: this.state, ready: this.ready, party: this.party, match: this.match && { id: this.match.id, role: this.match.role }, size: this.size, everyone, matches: [...matches].map(([id, players]) => ({ id, players })) };
   }
 
   told() {
-    this.onState?.({ id: this.id, name: this.name, state: this.state, match: this.match, address: this.address, lobby: this.lobby, host: !!this.matchmaker, ready: this.ready, party: this.party });
-  }
-}
-
-/// The rounds and the matches, kept by one page's agent.
-export class Matchmaker {
-  constructor(agent) {
-    this.agent = agent;
-    this.size = agent.size;
-    this.pages = new Map(); // id -> { name, address, heard, match, ready, readySince, party }
-    this.round = { players: [], since: null }; // the open round filling up
-    this.matches = new Map(); // id -> { server, players, alive, launched, clientsTold, party }
-    this.next = 1;
-    this.toldAt = -Infinity;
-  }
-
-  hear(message) {
-    const now = this.agent.now();
-    if (message.t === "here") {
-      const page = this.pages.get(message.id) ?? { match: null, readySince: null };
-      if (message.ready && !page.ready) page.readySince = now;
-      Object.assign(page, { name: message.name, address: message.address, heard: now, ready: !!message.ready, party: message.party ?? null });
-      this.pages.set(message.id, page);
-    } else if (message.t === "start") {
-      // A party's leader starts its match: whoever of it is free.
-      const members = [...this.pages].filter(([id, p]) => p.party === message.party && this.free(id)).map(([id]) => id);
-      members.sort((a, b) => (a === message.party ? -1 : b === message.party ? 1 : 0));
-      if (members.length >= 2) this.launch(members.slice(0, this.size), message.party);
-    } else if (message.t === "serving") {
-      // The server is up: its clients may come.
-      const match = this.matches.get(message.match);
-      if (!match || match.clientsTold) return;
-      match.clientsTold = true;
-      const server = this.pages.get(match.server)?.address;
-      for (const id of match.players) {
-        if (id === match.server) continue;
-        this.agent.send({ t: "assign", to: id, match: message.match, role: "client", server, args: clientArgs(server) });
-      }
-    } else if (message.t === "launched") {
-      const match = this.matches.get(message.match);
-      if (match) match.launched = true;
-    } else if (message.t === "died" || message.t === "left") {
-      const match = this.matches.get(message.match);
-      if (!match) return;
-      match.alive.delete(message.id);
-      if (message.t === "left") this.release(message.id);
-      this.settle(message.match);
-    }
-  }
-
-  /// A page that may be put in a match: heard, its board's address known,
-  /// and in none.
-  free(id) {
-    const page = this.pages.get(id);
-    return !!page?.address && !page.match;
-  }
-
-  /// A page out of its match, back in the lobby: into the next round if it
-  /// is still ready, after those who were waiting.
-  release(id) {
-    const page = this.pages.get(id);
-    if (!page) return;
-    page.match = null;
-    if (page.ready) page.readySince = this.agent.now();
-  }
-
-  /// A match with one player or none left alive is over.
-  settle(id) {
-    const match = this.matches.get(id);
-    if (!match || match.alive.size > 1) return;
-    this.agent.send({ t: "end", match: id, winner: [...match.alive][0] ?? null });
-    for (const player of match.players) this.release(player);
-    this.matches.delete(id);
-  }
-
-  /// A match of `players`, the first its server.
-  launch(players, party = null) {
-    const id = `m${this.next++}`;
-    const match = { server: players[0], players, alive: new Set(players), launched: false, clientsTold: false, party };
-    this.matches.set(id, match);
-    for (const player of players) this.pages.get(player).match = id;
-    this.round.players = this.round.players.filter((p) => !players.includes(p));
-    this.agent.send({ t: "assign", to: match.server, match: id, role: "server", args: serverArgs(players.length) });
-  }
-
-  tick(now) {
-    // Pages not heard from are gone; a match whose server went ends.
-    for (const [id, page] of this.pages) {
-      if (now - page.heard < GONE_MS) continue;
-      this.pages.delete(id);
-      for (const [matchId, match] of this.matches) {
-        match.alive.delete(id);
-        if (match.server === id) match.alive.clear();
-        this.settle(matchId);
-      }
-    }
-    // The open round: ready players not in a party, longest ready first.
-    const open = (id) => this.free(id) && this.pages.get(id).ready && !this.pages.get(id).party;
-    this.round.players = this.round.players.filter(open);
-    const waiting = [...this.pages].filter(([id]) => open(id) && !this.round.players.includes(id)).sort(([, a], [, b]) => a.readySince - b.readySince);
-    for (const [id] of waiting) {
-      if (this.round.players.length >= this.size) break;
-      this.round.players.push(id);
-    }
-    if (this.round.players.length < 2) this.round.since = null;
-    else this.round.since ??= now;
-    if (this.round.players.length >= this.size || (this.round.players.length >= 2 && now - this.round.since >= ROUND_WAIT_MS)) {
-      this.launch([...this.round.players]);
-      this.round = { players: [], since: null };
-    }
-    if (now - this.toldAt >= EVERY_MS) {
-      this.toldAt = now;
-      const name = (id) => this.pages.get(id)?.name ?? id.slice(0, 8);
-      const parties = new Map();
-      for (const [id, page] of this.pages) if (page.party) parties.set(page.party, [...(parties.get(page.party) ?? []), { id, name: page.name, free: this.free(id) }]);
-      this.agent.send({
-        t: "lobby",
-        size: this.size,
-        here: [...this.pages].map(([id, p]) => ({ id, name: p.name, ready: p.ready, party: p.party, playing: !!p.match })),
-        round: { players: this.round.players.map((id) => ({ id, name: name(id) })), startsIn: this.round.since === null ? null : Math.max(0, ROUND_WAIT_MS - (now - this.round.since)) },
-        parties: [...parties].map(([leader, members]) => ({ leader, name: name(leader), members })),
-        matches: [...this.matches].map(([id, m]) => ({
-          id,
-          launched: m.launched,
-          party: m.party,
-          players: m.players.map((p) => ({ id: p, name: name(p), alive: m.alive.has(p), server: p === m.server })),
-        })),
-      });
-    }
+    this.onState?.(this.view());
   }
 }
