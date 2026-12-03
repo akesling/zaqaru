@@ -356,6 +356,8 @@ worker.onmessage = (event) => {
       // answers on the port greets it.
       if (terminalPort) {
         document.body.classList.add("bench");
+        // Where the bench starts: a board with a screen, at its game.
+        reveal(new URLSearchParams(location.search).get("reveal") ?? (demo?.screen ? "game" : "bench"));
         openTerminal();
         if (!playing && finished === null) $("play").click();
       }
@@ -507,6 +509,40 @@ function leaveOpening() {
   document.body.classList.remove("opening");
   drawLanes();
 }
+
+// ---- the bench, a layer at a time ---------------------------------------------
+//
+// A bench's page shows as much of it as asked: the game alone (a board with a
+// screen starts there); the board, with its memory as the game writes it;
+// the bench, with the machine's probe and Humility's session on it; and all
+// of zaqaru, the debugger. `&reveal=game|board|bench|zaqaru` starts at one.
+
+const REVEALS = ["game", "board", "bench", "zaqaru"];
+const REVEALED = {
+  game: { where: "the game", next: "show the board: its memory, as the game writes it" },
+  board: { where: "the board", next: "show the bench: the machine, and Humility at its probe" },
+  bench: { where: "the bench", next: "open all of zaqaru: the processes, the timeline, every panel" },
+  zaqaru: { where: "zaqaru", next: null },
+};
+let revealed = null;
+function reveal(level) {
+  revealed = level;
+  for (const name of REVEALS) document.body.classList.toggle(`reveal-${name}`, name === level);
+  if (level === "zaqaru") leaveOpening();
+  else if (!document.body.classList.contains("opening")) {
+    document.body.classList.add("opening");
+  }
+  const bar = $("reveal");
+  const { where, next } = REVEALED[level];
+  bar.querySelector(".where").textContent = where;
+  bar.querySelector(".back").hidden = level === "game";
+  const button = bar.querySelector(".next");
+  button.hidden = !next;
+  button.textContent = next ? `${next} →` : "";
+  if (level === "board" || level === "bench") memoryView?.element?.scrollIntoView?.({ block: "nearest" });
+}
+$("reveal").querySelector(".next").onclick = () => reveal(REVEALS[REVEALS.indexOf(revealed) + 1] ?? "zaqaru");
+$("reveal").querySelector(".back").onclick = () => reveal("game");
 
 // ---- the timeline ------------------------------------------------------------
 //
@@ -1070,7 +1106,7 @@ function makeTerminalPanel() {
     terminalRecall = Math.max(0, Math.min(terminalHistory.length, terminalRecall + (event.key === "ArrowUp" ? -1 : 1)));
     $("term-in").value = terminalHistory[terminalRecall] ?? "";
   };
-  $("term-machine").onclick = () => leaveOpening();
+  $("term-machine").onclick = () => reveal("zaqaru");
   $("term-example").onchange = () => {
     const name = $("term-example").value;
     if (!name) return;
