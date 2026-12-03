@@ -35,7 +35,8 @@ trap 'rm -rf "$out"' EXIT
 echo "release: building the site"
 env -u ZAQARU_RELAY -u ZAQARU_MODULE_URL "$here/build-site.sh" "$hubris" "$out/site"
 
-name=zaqaru-doom-lan-$tag
+# Assets named by the version, whether or not the tag says doom-lan too.
+name=zaqaru-doom-lan-${tag#doom-lan-}
 (cd "$out/site" && tar -czf "$out/$name-site.tar.gz" .)
 cat "$out"/site/web/demo/doom.wasm.part-* > "$out/$name-doom.wasm"
 (cd "$out" && shasum -a 256 "$name-site.tar.gz" "$name-doom.wasm" > "$name-SHA256SUMS")
