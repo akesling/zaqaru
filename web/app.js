@@ -1032,6 +1032,19 @@ function makeScreenPanel() {
   $("panels").prepend(element);
   equipPanel(element);
   screenView = new ScreenView(element.querySelector(".body"), { read, type: boardControl, live: () => boardTime === null && playing !== null, ask: askPixel });
+  if (screenView.canFullscreen) {
+    const full = document.createElement("button");
+    full.type = "button";
+    full.className = "fullscreen";
+    full.textContent = "⛶";
+    full.title = "full screen: the screen alone, filling the display, the mouse locked to it (Esc, or holding Esc, to return)";
+    full.onclick = (event) => {
+      event.stopPropagation();
+      screenView.fullscreen();
+    };
+    element.querySelector("h2 .tools").prepend(full);
+    screenView.onfullscreen = (on) => full.classList.toggle("on", on);
+  }
 }
 
 /// Where a pixel of the board's screen came from: the byte the display
