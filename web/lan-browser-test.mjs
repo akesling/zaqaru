@@ -16,7 +16,7 @@
 
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { openSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, openSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { extname, join, normalize } from "node:path";
 
@@ -94,13 +94,6 @@ async function tab(url) {
       if (reply.result?.exceptionDetails) throw reply.result.exceptionDetails.exception?.description ?? "evaluation failed";
       return reply.result?.result?.value;
     },
-    shot: async (selector) => {
-      const box = await send("Runtime.evaluate", { expression: `JSON.stringify(document.querySelector(${JSON.stringify(selector)})?.getBoundingClientRect())`, returnByValue: true }, sessionId);
-      const rect = JSON.parse(box.result?.result?.value ?? "null");
-      const clip = rect && rect.width ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height, scale: 1 } : undefined;
-      const reply = await send("Page.captureScreenshot", { format: "png", ...(clip ? { clip } : {}) }, sessionId);
-      return Buffer.from(reply.result.data, "base64");
-    },
   };
 }
 async function until(what, test, limit) {
@@ -165,10 +158,10 @@ if (scenario === "doom") {
   check("the guest's screen keeps changing: its game runs", seen[1].size > 5, `${seen[1].size} different pictures`);
   if (shots) {
     mkdirSync(shots, { recursive: true });
-    writeFileSync(join(shots, "host.png"), await host.shot("#screen"));
-    writeFileSync(join(shots, "guest.png"), await guest.shot("#screen"));
-    writeFileSync(join(shots, "host-page.png"), await host.shot("body"));
-    writeFileSync(join(shots, "guest-page.png"), await guest.shot("body"));
+    // The panel's own pixels, wherever it is on the page.
+    const canvas = async (t) => Buffer.from((await t.evaluate(`document.querySelector("#screen canvas").toDataURL("image/png")`)).split(",")[1], "base64");
+    writeFileSync(join(shots, "host.png"), await canvas(host));
+    writeFileSync(join(shots, "guest.png"), await canvas(guest));
     console.log(`screens saved in ${shots}`);
   }
 }
