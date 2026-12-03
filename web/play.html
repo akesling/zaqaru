@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Doom on a LAN of emulated boards</title>
+<style>
+  :root { --bg: #111; --fg: #ddd; --dim: #888; --accent: #e66; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--fg); font: 16px/1.5 ui-monospace, Menlo, monospace; }
+  main { max-width: 36em; padding: 24px 16px; }
+  h1 { font-size: 1.4rem; margin: 0 0 8px; }
+  p { color: var(--dim); }
+  input { font: inherit; padding: 6px 8px; background: #000; color: var(--fg); border: 1px solid #444; border-radius: 6px; width: 12em; }
+  button { font: inherit; padding: 6px 14px; background: var(--accent); color: #000; border: 0; border-radius: 6px; cursor: pointer; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 16px 0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Doom, on a LAN of emulated boards</h1>
+  <p>Each player runs Hubris's Doom on an emulated STM32H753, inside an x86-64 Linux container, inside WebAssembly, in this tab. The boards' Ethernet meets over iroh, as if on one switch.</p>
+  <p>Host a lobby, then send its invite link. In the lobby, tick <b>ready</b> to be put in the next round, or start a party and invite people to it. One life each; die, and you're back in the lobby.</p>
+  <div class="row">
+    <input id="name" placeholder="your name" maxlength="16" autocomplete="nickname">
+    <button id="host" type="button">Host a lobby</button>
+  </div>
+  <p>Joining one? Open the invite link someone sent you.</p>
+</main>
+<script>
+  // The player's page is the debugger's, in play mode, on the Doom module:
+  // see web/app.js for the parameters.
+  const MODULE = "demo/doom.parts.json";
+  document.getElementById("host").onclick = () => {
+    const name = document.getElementById("name").value.trim().replace(/[^\w-]/g, "").slice(0, 16);
+    const page = new URL("./", location.href);
+    for (const [key, value] of Object.entries({ module: MODULE, live: "80", terminal: "80", lobby: "host", quad: "4", play: "" })) page.searchParams.set(key, value);
+    if (name) page.searchParams.set("name", name);
+    location.href = page;
+  };
+</script>
+</body>
+</html>

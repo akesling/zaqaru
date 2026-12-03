@@ -6,6 +6,10 @@
 //   node web/lan-browser-test.mjs doom <server.wasm> <client.wasm> [--seconds 90] [--shots DIR]
 //   node web/lan-browser-test.mjs lobby <doom.wasm> [--pages 3] [--quad 2] [--seconds 600] [--shots DIR]
 //
+// --root DIR serves DIR rather than the repository, as a built site
+// (tools/site/build-site.sh) is served; --play opens the lobby's pages in
+// play mode.
+//
 // Modules are paths under web/, as the page loads them (demo/hubris.wasm). `hubris`:
 // the first tab's bench pings, and both boards answer it. `doom`: the
 // first tab's board serves a netgame and the second's joins it from the
@@ -21,7 +25,10 @@ import { mkdirSync, openSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { extname, join, normalize } from "node:path";
 
-const root = new URL("..", import.meta.url).pathname;
+const root = (() => {
+  const at = process.argv.indexOf("--root");
+  return at > 0 ? process.argv[at + 1].replace(/\/?$/, "/") : new URL("..", import.meta.url).pathname;
+})();
 const args = process.argv.slice(2);
 const option = (name, fallback) => (args.includes(`--${name}`) ? args[args.indexOf(`--${name}`) + 1] : fallback);
 const [scenario, ...modules] = args.filter((a, i) => !a.startsWith("--") && !args[i - 1]?.startsWith("--"));
@@ -29,7 +36,7 @@ const binary = option("binary", process.platform === "darwin" ? "/Applications/G
 const seconds = Number(option("seconds", 90));
 const shots = option("shots", null);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const types = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".wasm": "application/wasm", ".css": "text/css" };
+const types = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".wasm": "application/wasm", ".css": "text/css", ".json": "application/json" };
 
 const server = createServer(async (request, response) => {
   const path = normalize(decodeURIComponent(new URL(request.url, "http://x").pathname));
@@ -119,7 +126,7 @@ if (scenario === "lobby") {
   const pages = Number(option("pages", 3));
   const quad = Number(option("quad", 2));
   const names = ["ann", "bob", "cy", "dee", "eve"];
-  const lobbyPage = (join, name) => `${origin}/web/?module=${encodeURIComponent(firstModule)}&live=80&terminal=80&lobby=${encodeURIComponent(join)}&name=${name}&quad=${quad}`;
+  const lobbyPage = (join, name) => `${origin}/web/?module=${encodeURIComponent(firstModule)}&live=80&terminal=80&lobby=${encodeURIComponent(join)}&name=${name}&quad=${quad}${args.includes("--play") ? "&play" : ""}`;
   const tabs = [await tab(lobbyPage("host", names[0]))];
   const invite = await until("an invite link", () => tabs[0].evaluate(`document.querySelector("#lan-bar a")?.href ?? null`), 60_000);
   check("the first page hosts a lobby and shows an invite link", invite !== null, consoleLines.join("\n"));

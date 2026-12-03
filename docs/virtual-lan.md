@@ -73,3 +73,39 @@ The firmware is the Hubris fork's `doom-net` branch:
 The game is lockstep, so a match runs at its slowest board's pace.
 Chocolate's server accepts players only before launch, so a player who
 leaves can't rejoin that match.
+
+## Deploying the lobby as a static site
+
+`tools/site/build-site.sh` builds everything a static host needs into
+`site/`:
+
+- the page, in play mode;
+- the iroh bridge, with the relay compiled in;
+- the Doom module.
+
+```sh
+ZAQARU_RELAY=https://relay.example.com tools/site/build-site.sh ../hubris-doom-net site/
+npx wrangler pages deploy site --project-name <name>    # or any static host
+```
+
+Players open `/` (which goes to `web/play.html`), name themselves and host a
+lobby, or open an invite link someone sent them. The hosting tab keeps the
+lobby, so it stays open while people play.
+
+- **The module.** It is 54 MB, and Cloudflare Pages takes files of at most
+  25 MiB, so by default the script splits it into 24 MiB parts. The page
+  fetches them through `doom.parts.json` and joins them.
+- **R2 instead.** With `ZAQARU_MODULE_URL=https://<bucket>/doom.wasm`, the
+  page loads the module from there, and the script leaves `doom.wasm` next to
+  the site to upload. The bucket must be public, with a CORS rule allowing
+  `GET` from the site's origin.
+- **Headers.** The site needs no special headers: no SharedArrayBuffer, so no
+  COOP/COEP. `_headers` only sets caching.
+- **The relay.** Every page connects to the relay compiled in, through a
+  WebSocket.
+- **The build needs:** docker, Hubris's toolchain, and the `zaqaru-doom-bench`
+  image that `demo/doom/build.sh` makes. The script reuses that image's
+  Humility, door program and WAD.
+
+`node web/lan-browser-test.mjs lobby demo/doom.parts.json --root site --play`
+plays a built site's lobby in three headless Chrome tabs.

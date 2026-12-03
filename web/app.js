@@ -2526,6 +2526,8 @@ function showLobby({ id, name, state, match, lobby, ready, party }) {
 // container; `&every=…` sets the checkpoint interval, and `&budget=…` the
 // most of a live run's time, in percent, checkpoints may take.
 const params = new URLSearchParams(location.search);
+// A player's page rather than a debugger's: the lobby and the screen.
+if (params.has("play")) document.body.classList.add("play");
 $("demo").value = demo ? demoName : "";
 $("demo").onchange = () => {
   if (embedded) {
@@ -2568,6 +2570,18 @@ window.addEventListener("message", (event) => {
     if (!playing && finished === null) $("play").click();
   }
 });
+/// A module by URL, or, from a `.parts.json` manifest, the parts it lists
+/// joined: how a module larger than a host's largest file is served (see
+/// tools/site/build-site.sh). The parts' URLs are relative to the manifest.
+async function fetchModule(url) {
+  if (!url.endsWith(".parts.json")) return fetch(url).then((r) => (r.ok ? r.blob() : Promise.reject(`${url}: ${r.status}`)));
+  const manifest = await fetch(url).then((r) => (r.ok ? r.json() : Promise.reject(`${url}: ${r.status}`)));
+  const parts = await Promise.all(manifest.parts.map((part) => fetch(new URL(part, new URL(url, location.href))).then((r) => (r.ok ? r.blob() : Promise.reject(`${part}: ${r.status}`)))));
+  const blob = new Blob(parts);
+  if (manifest.size && blob.size !== manifest.size) throw `${url}: the parts come to ${blob.size} bytes, not ${manifest.size}`;
+  return blob;
+}
+
 if (params.get("module")) {
   $("status").textContent = "fetching…";
   if (params.get("live") !== null) $("publish").value = params.get("live");
@@ -2575,7 +2589,7 @@ if (params.get("module")) {
   $("every").value = every;
   if (params.get("budget")) $("budget").value = params.get("budget");
   const fetchOptional = (name) => (params.get(name) ? fetch(params.get(name)).then((r) => (r.ok ? r.blob() : Promise.reject(`${params.get(name)}: ${r.status}`))) : Promise.resolve(null));
-  Promise.all([fetch(params.get("module")).then((r) => r.blob()), fetchOptional("tape"), fetchOptional("snapshot")])
+  Promise.all([fetchModule(params.get("module")), fetchOptional("tape"), fetchOptional("snapshot")])
     .then(([m, t, s]) => loadFiles(m, t, s, every))
     .catch((why) => ($("status").textContent = String(why)));
 }

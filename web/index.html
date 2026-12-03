@@ -92,6 +92,16 @@
   body.opening.bench #panels > #memory { display: block; flex: 1 1 100%; }
   body.opening.bench #panels > #screen:not([hidden]) { display: block; flex: 1 1 100%; }
   #screen { max-height: none; resize: none; }
+  /* Play: a player's page, not a debugger's — the LAN, the lobby and the
+     board's screen, large, and nothing else (&play). */
+  body.play header, body.play #timeline, body.play #events-panel { display: none !important; }
+  body.play #store > :not(#panels) { display: none !important; }
+  body.play #panels > * { display: none !important; }
+  body.play #panels > #screen:not([hidden]) { display: block !important; max-width: none; border: 0; }
+  body.play #panels { display: block !important; max-width: none !important; margin: 0 !important; }
+  body.play main { display: block; }
+  body.play .screen-canvas { max-width: min(100vw, 160vh); }
+  body.play #screen > h2 { display: none; }
   .screen-canvas { display: block; width: 100%; max-width: 960px; aspect-ratio: 8 / 5; margin: 0 auto; image-rendering: pixelated; background: #000; outline: none; }
   .screen-canvas:focus { box-shadow: 0 0 0 2px var(--accent, #4a8); }
   .screen-status { text-align: center; margin-top: 4px; }
