@@ -1004,19 +1004,6 @@ function makeScreenPanel() {
   $("panels").prepend(element);
   equipPanel(element);
   screenView = new ScreenView(element.querySelector(".body"), { read, type: boardControl, live: () => boardTime === null && playing !== null, ask: askPixel });
-  if (screenView.canFullscreen) {
-    const full = document.createElement("button");
-    full.type = "button";
-    full.className = "fullscreen";
-    full.textContent = "⛶";
-    full.title = "full screen: the screen alone, filling the display, the mouse locked to it (Esc, or holding Esc, to return)";
-    full.onclick = (event) => {
-      event.stopPropagation();
-      screenView.fullscreen();
-    };
-    element.querySelector("h2 .tools").prepend(full);
-    screenView.onfullscreen = (on) => full.classList.toggle("on", on);
-  }
 }
 
 /// Where a pixel of the board's screen came from: the byte the display
@@ -2516,7 +2503,6 @@ function showLobby(view) {
       else if (act === "leave") worker.postMessage({ type: "lobby-leave" });
       else if (act === "play") worker.postMessage({ type: "lobby-play" });
       else if (act === "copy") navigator.clipboard?.writeText(event.target.dataset.link);
-      else if (act === "fullscreen") screenView?.fullscreen();
       else if (act === "key") {
         const id = event.target.dataset.full;
         if (!keysOpen.delete(id)) keysOpen.add(id);
@@ -2540,7 +2526,6 @@ function showLobby(view) {
   }
   for (const m of matches) lines.push(`match ${esc(m.id)}: ${m.players.map((p) => `${p.state === "dead" ? "<s>" : ""}${esc(p.name)}${p.state === "dead" ? "</s>" : ""}`).join(" · ")}`);
   lines.push(`<details open><summary>everyone here (${everyone.length})</summary>${everyone.map((p) => `<div>${esc(p.name)}${p.me ? " (you)" : ""} ${keyId(p.id)} <span style="opacity:.7">${status(p)}</span></div>`).join("")}</details>`);
-  if (screenView?.canFullscreen) lines[0] += ` <button type="button" data-act="fullscreen">⛶ full screen</button>`;
   panel.innerHTML = lines.map((l) => `<div>${l}</div>`).join("");
   showMatch(lobbyState);
 }
@@ -2557,7 +2542,6 @@ function showMatch({ state, match, result } = {}) {
     overlay = document.createElement("div");
     overlay.className = "match-overlay";
     body.appendChild(overlay);
-    if (screenView) screenView.fullscreenTarget = body;
   }
   const esc = (t) => String(t).replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
   const rule = "one life each · the last one standing wins";

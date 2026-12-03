@@ -26,11 +26,12 @@
 // at most every `MOUSE_MS`, what a packet could not carry kept for the
 // next, so a fast flick is not three bytes a pixel down a 115200-baud line.
 //
-// Full screen (`fullscreen`, the panel's ⛶): the canvas alone, as large as
-// the display takes it at the panel's own shape, the pointer locked to it.
-// Where the browser can keep Esc from itself (the Keyboard Lock API), Esc
-// goes to the board there, and holding it leaves; where it cannot, Esc
-// leaves full screen as it does anywhere.
+// Full screen (`fullscreen`): a button under the screen, "⛶ Full screen",
+// fills the display with the screen and whatever is laid over it, as large
+// as the display takes it at the panel's own shape, the pointer locked to
+// it. Esc leaves, as it does full screen anywhere — the key is not kept
+// from the browser, so the way back is never a key held — and so does the
+// same button, which stays in a corner of the picture.
 
 /// KeyboardEvent.code to set 1 scan codes, extended ones as two bytes.
 const SCAN_CODES = {
@@ -75,11 +76,15 @@ export class ScreenView {
     this.held = new Set();
     this.shown = 0; // frames drawn, and since when, for the rate
     this.since = performance.now();
-    body.innerHTML = `<canvas class="screen-canvas" tabindex="0" title="click, then play: the mouse turns, walks and fires (right button strafes); arrows move, Ctrl or ⌘ fires, Space opens, Alt strafes, Shift runs; Esc lets the mouse go, and again for the menu. ⛶ in the heading fills the display. Alt-click a pixel to ask where it came from"></canvas>
-      <div class="dim screen-status">no frame yet</div>`;
+    body.innerHTML = `<canvas class="screen-canvas" tabindex="0" title="click, then play: the mouse turns, walks and fires (right button strafes); arrows move, Ctrl or ⌘ fires, Space opens, Alt strafes, Shift runs; Esc lets the mouse go, and again for the menu. The button below fills the display. Alt-click a pixel to ask where it came from"></canvas>
+      <div class="screen-bar"><button type="button" class="screen-full" hidden>⛶ Full screen</button><span class="dim screen-status">no frame yet</span></div>`;
+    this.body = body;
     this.canvas = body.querySelector("canvas");
     this.status = body.querySelector(".screen-status");
     this.context = this.canvas.getContext("2d");
+    this.fullButton = body.querySelector(".screen-full");
+    this.fullButton.hidden = !this.canFullscreen;
+    this.fullButton.addEventListener("click", () => this.fullscreen());
     this.canvas.addEventListener("keydown", (event) => this.key(event, true));
     this.canvas.addEventListener("keyup", (event) => this.key(event, false));
     // Keys still down when the screen loses the focus are let go, or the
@@ -126,11 +131,8 @@ export class ScreenView {
       this.moved = [0, 0];
     });
     document.addEventListener("fullscreenchange", () => {
-      const full = document.fullscreenElement === (this.fullscreenTarget ?? this.canvas);
-      // Esc to the board rather than out of full screen, where that can be
-      // asked for; let go again with the screen.
-      if (full) navigator.keyboard?.lock?.(["Escape"]).catch(() => {});
-      else navigator.keyboard?.unlock?.();
+      const full = document.fullscreenElement === this.body;
+      this.fullButton.textContent = full ? "Exit full screen" : "⛶ Full screen";
       this.onfullscreen?.(full);
     });
     setInterval(() => this.sendMouse(), MOUSE_MS);
@@ -141,10 +143,6 @@ export class ScreenView {
     requestAnimationFrame(tick);
   }
 
-  /// What fills the display: the canvas, or, set by whoever lays things over
-  /// it (a match's overlay), the element holding both.
-  fullscreenTarget = null;
-
   /// Whether the browser lets a page fill the screen at all.
   get canFullscreen() {
     return Boolean(document.fullscreenEnabled && this.canvas.requestFullscreen);
@@ -153,10 +151,11 @@ export class ScreenView {
   /// Fills the display with the screen, or gives it back. Asked for from a
   /// click, so the pointer can be locked with it.
   async fullscreen() {
-    const target = this.fullscreenTarget ?? this.canvas;
-    if (document.fullscreenElement === target) return document.exitFullscreen();
+    // The panel's body, not the canvas alone: the button to leave, and
+    // anything laid over the screen (a match's overlay), come with it.
+    if (document.fullscreenElement === this.body) return document.exitFullscreen();
     try {
-      await target.requestFullscreen({ navigationUI: "hide" });
+      await this.body.requestFullscreen({ navigationUI: "hide" });
     } catch {
       return; // refused: the screen stays where it is
     }
