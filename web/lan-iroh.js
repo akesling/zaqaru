@@ -32,6 +32,20 @@ function load() {
 
 /// A node bound to n0's relays, once it has a home relay to be reached at.
 /// A node, on `relay` (a URL) if given, else on n0's public relays.
+///
+/// The node is the wasm's LanNode, so its methods pass straight through:
+/// besides id(), ticket(), dial(ticket), accept() and close(), there is
+///
+///   const lobby = await node.joinLobby(name);
+///
+/// which joins the lobby `name`, a gossip topic every page joining the same
+/// name shares, with no host (see tools/lan-iroh/src/lobby.rs). It resolves
+/// once joined, up to about 10 s for the first page in a lobby. The lobby
+/// has broadcast(bytes) (a Uint8Array of at most 4 KiB, to every other
+/// member; nothing comes back to the sender), recv() (the next message, as
+/// {from: endpoint id, bytes}; rejects once closed), isBeacon(), peers()
+/// (the endpoint ids of its current gossip neighbours, a few members, not
+/// all), beaconId() and close().
 export async function createNode(relay = null) {
   await load();
   return LanNode.create(relay ?? undefined);

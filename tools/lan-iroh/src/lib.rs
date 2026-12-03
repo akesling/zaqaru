@@ -20,11 +20,15 @@
 //! for but does not mind.
 
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, RelayUrl,
+    Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey,
     endpoint::{Connection, SendStream, presets},
+    protocol::{AcceptError, ProtocolHandler, Router},
 };
+use iroh_gossip::Gossip;
 use n0_future::task;
 use wasm_bindgen::prelude::*;
+
+mod lobby;
 
 /// The protocol a node accepts and dials: anything else is refused in the
 /// handshake.
@@ -56,9 +60,54 @@ const RELAY: Option<&str> = match option_env!("ZAQARU_RELAY") {
 };
 
 /// An iroh endpoint for one page's side of the LAN.
+///
+/// A router on it takes two protocols: `zaqaru/lan/1`, whose connections
+/// wait for `accept()`, and iroh-gossip's, for the lobby.
 #[wasm_bindgen]
 pub struct LanNode {
     endpoint: Endpoint,
+    router: Router,
+    gossip: Gossip,
+    /// The relay the endpoint was bound to, if not n0's: a lobby's beacon
+    /// binds to the same.
+    relay: Option<RelayUrl>,
+    incoming: async_channel::Receiver<Connection>,
+}
+
+/// Binds an endpoint on `relay`, or n0's public relays, with `secret` as
+/// its key or a fresh one, and waits until it has a home relay.
+pub(crate) async fn bind(relay: Option<RelayUrl>, secret: Option<SecretKey>) -> Result<Endpoint, JsError> {
+    let mut builder = Endpoint::builder(presets::N0);
+    if let Some(url) = relay {
+        builder = builder.relay_mode(iroh::endpoint::RelayMode::custom([url]));
+    }
+    if let Some(secret) = secret {
+        builder = builder.secret_key(secret);
+    }
+    let endpoint = builder.bind().await.map_err(js_err)?;
+    endpoint.online().await;
+    Ok(endpoint)
+}
+
+/// Gossip for one endpoint. Lobby messages are up to 4 KiB and a 40-byte
+/// header; this leaves room for gossip's own framing.
+pub(crate) fn spawn_gossip(endpoint: &Endpoint) -> Gossip {
+    Gossip::builder().max_message_size(8192).spawn(endpoint.clone())
+}
+
+/// Hands each `zaqaru/lan/1` connection the router accepts to
+/// `LanNode::accept`.
+#[derive(Debug, Clone)]
+struct LanAccept(async_channel::Sender<Connection>);
+
+impl ProtocolHandler for LanAccept {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        // A node nobody accepts on holds INBOX dialers, then turns them away.
+        if self.0.try_send(connection.clone()).is_err() {
+            connection.close(1u32.into(), b"not accepting");
+        }
+        Ok(())
+    }
 }
 
 #[wasm_bindgen]
@@ -69,15 +118,26 @@ impl LanNode {
     /// home relay, so that its ticket names one. Every page on a LAN has to
     /// reach the relay the others are on.
     pub async fn create(relay: Option<String>) -> Result<LanNode, JsError> {
-        let mut builder = Endpoint::builder(presets::N0).alpns(vec![ALPN.to_vec()]);
         let relay = relay.filter(|r| !r.trim().is_empty()).or(RELAY.map(str::to_string));
-        if let Some(relay) = relay {
-            let url = relay.trim().parse::<RelayUrl>().map_err(js_err)?;
-            builder = builder.relay_mode(iroh::endpoint::RelayMode::custom([url]));
-        }
-        let endpoint = builder.bind().await.map_err(js_err)?;
-        endpoint.online().await;
-        Ok(LanNode { endpoint })
+        let relay = match relay {
+            Some(relay) => Some(relay.trim().parse::<RelayUrl>().map_err(js_err)?),
+            None => None,
+        };
+        let endpoint = bind(relay.clone(), None).await?;
+        let gossip = spawn_gossip(&endpoint);
+        let (deliver, incoming) = async_channel::bounded(INBOX);
+        let router = Router::builder(endpoint.clone())
+            .accept(ALPN, LanAccept(deliver))
+            .accept(iroh_gossip::ALPN, gossip.clone())
+            .spawn();
+        Ok(LanNode { endpoint, router, gossip, relay, incoming })
+    }
+
+    /// Joins the lobby `name`: one gossip topic that every node joining the
+    /// same name shares, with no host. See `lobby.rs`.
+    #[wasm_bindgen(js_name = joinLobby)]
+    pub async fn join_lobby(&self, name: String) -> Result<lobby::Lobby, JsError> {
+        lobby::Lobby::join(self.endpoint.clone(), self.gossip.clone(), self.relay.clone(), name).await
     }
 
     /// The endpoint's id: its public key, which is all a peer needs to dial
@@ -114,18 +174,16 @@ impl LanNode {
     /// The next peer to dial this node. A handshake that fails is skipped,
     /// and the wait goes on to the next.
     pub async fn accept(&self) -> Result<LinkHandle, JsError> {
-        loop {
-            let Some(incoming) = self.endpoint.accept().await else {
-                return Err(JsError::new("the node is closed"));
-            };
-            if let Ok(connection) = incoming.await {
-                return Ok(LinkHandle::new(connection));
-            }
+        match self.incoming.recv().await {
+            Ok(connection) => Ok(LinkHandle::new(connection)),
+            Err(_) => Err(JsError::new("the node is closed")),
         }
     }
 
     /// Closes every link and leaves the relay.
     pub async fn close(&self) {
+        self.incoming.close();
+        let _ = self.router.shutdown().await;
         self.endpoint.close().await;
     }
 }

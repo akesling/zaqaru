@@ -14,9 +14,12 @@ crate-type = ["cdylib"]
 
 [dependencies]
 async-channel = "2"
+blake3 = "1"
 console_error_panic_hook = "0.1"
 getrandom = { version = "0.3", features = ["wasm_js"] }
 iroh = { version = "1", default-features = false, features = ["tls-ring"] }
+# The lobby. 0.103 is the newest, and needs iroh 1.4 or later.
+iroh-gossip = { version = "0.103", default-features = false, features = ["net"] }
 js-sys = "0.3"
 n0-future = "0.3"
 # The CLI that build.sh runs must be exactly this version.
