@@ -22,8 +22,11 @@
 // An agent tells its board through the bench (BenchPort): `args …` puts a
 // command line for the game on the board's NOR and resets it. What it hears
 // of its board is the game's serial line: `doom: address …` at boot, then
-// `doom: waiting`, `doom: launched`, `doom: dead`, `doom: left` and
-// `doom: disconnected`.
+// `doom: waiting`, `doom: launched`, `doom: player N` (which this board's
+// player is), `doom: frag K V` (player K killed player V; 0 for no one),
+// `doom: dead`, `doom: left` and `doom: disconnected`. Each page says its
+// player's number, so every page can put names to the frags; a match's
+// server says who won it.
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -112,6 +115,11 @@ export class LobbyAgent {
     this.seen = ""; // the end of the serial text last read
     this.saidAt = -Infinity;
     this.roundSince = null; // since when this agent has had a round of two
+    this.player = null; // this board's player number in its match
+    this.frags = []; // { at, killer, victim } numbers, this match's
+    this.roster = new Map(); // this match's players' numbers -> names, as said
+    this.result = null; // { match, winner, at }: the last match's end
+    this.lastMatch = null;
     const sent = port.onSent;
     port.onSent = (frame) => {
       sent?.(frame);
@@ -152,6 +160,8 @@ export class LobbyAgent {
     if (from === this.id) return;
     if (message.t === "here") {
       this.peers.set(from, { ...message, seen: now });
+      // Kept for the match, though the player leave it.
+      if (this.match && message.match === this.match.id && message.player) this.roster.set(message.player, message.name);
     } else if (message.t === "propose" && message.players.includes(this.id)) {
       const yes = this.free() && !this.commitment && (message.party ? this.party === message.party : this.ready && !this.party);
       if (yes) this.commitment = { match: message.match, server: from, at: now };
@@ -165,6 +175,8 @@ export class LobbyAgent {
       if (!message.players.includes(this.id)) return this.told();
       this.match = { id: message.match, role: "client", server: from, players: message.players };
       this.state = "assigned";
+      this.frags = [];
+      this.roster = new Map();
     } else if (message.t === "cancel" && this.commitment?.match === message.match) {
       this.commitment = null;
     } else if (message.t === "serving" && this.match?.id === message.match && this.match.role === "client" && this.state === "assigned") {
@@ -174,8 +186,9 @@ export class LobbyAgent {
     } else if ((message.t === "died" || message.t === "left") && this.match?.role === "server" && this.match.id === message.match) {
       this.match.alive.delete(from);
       this.settle();
-    } else if (message.t === "end" && this.match?.id === message.match && this.match.role === "client") {
-      this.leave();
+    } else if (message.t === "end" && (this.match?.id === message.match || this.lastMatch === message.match)) {
+      this.result = { match: message.match, winner: message.winner, at: now };
+      if (this.match?.role === "client") this.leave();
     }
     this.told();
   }
@@ -197,6 +210,13 @@ export class LobbyAgent {
     this.seen = text.slice(-200);
     for (const [, address] of fresh.matchAll(/doom: address (fe80:[0-9a-f:]+)/g)) this.address = address;
     for (const [, marker] of fresh.matchAll(/doom: (waiting|launched|dead|left|disconnected)\b/g)) this.marker(marker);
+    for (const [, n] of fresh.matchAll(/doom: player (\d+)/g)) {
+      this.player = Number(n);
+      this.roster.set(this.player, this.name);
+    }
+    for (const [, killer, victim] of fresh.matchAll(/doom: frag (\d+) (\d+)/g)) {
+      this.frags.push({ at: now, killer: Number(killer), victim: Number(victim) });
+    }
     // Peers not heard from are gone; a match whose server went is over.
     for (const [id, peer] of this.peers) {
       if (now - peer.seen < GONE_MS) continue;
@@ -281,13 +301,17 @@ export class LobbyAgent {
     this.space.broadcast({ t: "go", match: proposal.match, players: proposal.accepted });
     this.match = { id: proposal.match, role: "server", server: this.id, players: proposal.accepted, alive: new Set(proposal.accepted) };
     this.state = "assigned";
+    this.frags = [];
+    this.roster = new Map();
     this.tell(`args ${serverArgs(proposal.accepted.length)}`);
   }
 
   /// A served match with one player or none left alive is over.
   settle() {
     if (this.match?.role !== "server" || this.match.alive.size > 1) return;
-    this.space.broadcast({ t: "end", match: this.match.id });
+    const winner = [...this.match.alive][0] ?? null;
+    this.result = { match: this.match.id, winner, at: this.now() };
+    this.space.broadcast({ t: "end", match: this.match.id, winner });
     this.leave();
   }
 
@@ -295,7 +319,9 @@ export class LobbyAgent {
   /// into the next round at once if still ready.
   leave() {
     this.match?.unlink?.();
+    this.lastMatch = this.match?.id ?? this.lastMatch;
     this.match = null;
+    this.player = null;
     this.state = "idle";
     if (this.ready) this.readySince = this.now();
     this.tell("args");
@@ -313,6 +339,7 @@ export class LobbyAgent {
       party: this.party,
       state: this.state,
       match: this.match?.id ?? null,
+      player: this.player,
     });
   }
 
@@ -324,7 +351,30 @@ export class LobbyAgent {
     ];
     const matches = new Map();
     for (const p of everyone) if (p.match) matches.set(p.match, [...(matches.get(p.match) ?? []), p]);
-    return { id: this.id, name: this.name, state: this.state, ready: this.ready, party: this.party, match: this.match && { id: this.match.id, role: this.match.role }, size: this.size, everyone, matches: [...matches].map(([id, players]) => ({ id, players })) };
+    // This match's players by their numbers in the game, for its frags.
+    const nameOf = (id) => (id === this.id ? this.name : this.peers.get(id)?.name ?? id?.slice(0, 8));
+    const who = (n) => (n === 0 ? null : this.roster.get(n) ?? `player ${n}`);
+    const players = this.match?.players ?? [];
+    const out = new Set(this.frags.map((f) => f.victim));
+    return {
+      id: this.id,
+      name: this.name,
+      state: this.state,
+      ready: this.ready,
+      party: this.party,
+      match: this.match && {
+        id: this.match.id,
+        role: this.match.role,
+        players: players.length,
+        alive: Math.max(0, players.length - out.size),
+        frags: this.frags.slice(-6).map((f) => ({ at: f.at, killer: f.killer === f.victim ? null : who(f.killer), victim: who(f.victim), self: f.killer === f.victim, you: f.victim === this.player })),
+        you: this.player,
+      },
+      result: this.result && { match: this.result.match, winner: this.result.winner && nameOf(this.result.winner), you: this.result.winner === this.id, at: this.result.at },
+      size: this.size,
+      everyone,
+      matches: [...matches].map(([id, players]) => ({ id, players })),
+    };
   }
 
   told() {

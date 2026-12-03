@@ -1004,6 +1004,19 @@ function makeScreenPanel() {
   $("panels").prepend(element);
   equipPanel(element);
   screenView = new ScreenView(element.querySelector(".body"), { read, type: boardControl, live: () => boardTime === null && playing !== null, ask: askPixel });
+  if (screenView.canFullscreen) {
+    const full = document.createElement("button");
+    full.type = "button";
+    full.className = "fullscreen";
+    full.textContent = "⛶";
+    full.title = "full screen: the screen alone, filling the display, the mouse locked to it (Esc, or holding Esc, to return)";
+    full.onclick = (event) => {
+      event.stopPropagation();
+      screenView.fullscreen();
+    };
+    element.querySelector("h2 .tools").prepend(full);
+    screenView.onfullscreen = (on) => full.classList.toggle("on", on);
+  }
 }
 
 /// Where a pixel of the board's screen came from: the byte the display
@@ -2487,7 +2500,9 @@ function keyId(id) {
 /// key; everyone in the space, each with their key; the matches being
 /// played; and what this player can do — be ready for the next round, or
 /// start a party and invite people to it, and start its match.
-function showLobby({ id, name, state, match, ready, party, size, everyone = [], matches = [], beacon }) {
+function showLobby(view) {
+  lobbyState = view;
+  const { id, name, state, match, ready, party, size, everyone = [], matches = [], beacon } = view;
   let panel = $("lobby-panel");
   if (!panel) {
     panel = document.createElement("div");
@@ -2501,6 +2516,7 @@ function showLobby({ id, name, state, match, ready, party, size, everyone = [], 
       else if (act === "leave") worker.postMessage({ type: "lobby-leave" });
       else if (act === "play") worker.postMessage({ type: "lobby-play" });
       else if (act === "copy") navigator.clipboard?.writeText(event.target.dataset.link);
+      else if (act === "fullscreen") screenView?.fullscreen();
       else if (act === "key") {
         const id = event.target.dataset.full;
         if (!keysOpen.delete(id)) keysOpen.add(id);
@@ -2524,7 +2540,44 @@ function showLobby({ id, name, state, match, ready, party, size, everyone = [], 
   }
   for (const m of matches) lines.push(`match ${esc(m.id)}: ${m.players.map((p) => `${p.state === "dead" ? "<s>" : ""}${esc(p.name)}${p.state === "dead" ? "</s>" : ""}`).join(" · ")}`);
   lines.push(`<details open><summary>everyone here (${everyone.length})</summary>${everyone.map((p) => `<div>${esc(p.name)}${p.me ? " (you)" : ""} ${keyId(p.id)} <span style="opacity:.7">${status(p)}</span></div>`).join("")}</details>`);
+  if (screenView?.canFullscreen) lines[0] += ` <button type="button" data-act="fullscreen">⛶ full screen</button>`;
   panel.innerHTML = lines.map((l) => `<div>${l}</div>`).join("");
+  showMatch(lobbyState);
+}
+
+/// A match, laid over the board's screen: getting ready, with the rule
+/// (one life; the last one standing wins); then who is left and the frags
+/// as they come; this player's death, and by whose hand; and the winner.
+let lobbyState = null;
+function showMatch({ state, match, result } = {}) {
+  const body = $("screen")?.querySelector(".body");
+  if (!body) return;
+  let overlay = body.querySelector(".match-overlay");
+  if (!overlay) {
+    overlay = document.createElement("div");
+    overlay.className = "match-overlay";
+    body.appendChild(overlay);
+    if (screenView) screenView.fullscreenTarget = body;
+  }
+  const esc = (t) => String(t).replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
+  const rule = "one life each · the last one standing wins";
+  const parts = [];
+  if (match && (state === "committed" || state === "assigned" || state === "serving")) {
+    parts.push(`<div class="banner">Get ready: a match of ${match.players}<small>${rule}<br>${match.role === "server" ? "your board is starting the game…" : "joining the game…"}</small></div>`);
+  } else if (match) {
+    parts.push(`<div class="hud">${match.alive} of ${match.players} alive · last one standing wins</div>`);
+    const recent = match.frags.filter((f) => Date.now() - f.at < 10_000).slice(-4);
+    parts.push(`<div class="feed">${recent.map((f) => (f.self ? `${esc(f.victim)} died by their own hand` : f.killer ? `${esc(f.killer)} fragged ${esc(f.victim)}` : `${esc(f.victim)} died`)).map((l) => `<div>${l}</div>`).join("")}</div>`);
+    if (state === "dead") {
+      // This player's own death, and whose doing it was.
+      const death = match.frags.filter((f) => f.you).at(-1);
+      const how = !death ? "" : death.self ? " — by your own hand" : death.killer ? ` — fragged by ${esc(death.killer)}` : "";
+      parts.push(`<div class="banner">You're out${how}<small>watching until the match ends; then you're back in the lobby</small></div>`);
+    }
+  } else if (result && Date.now() - result.at < 8_000) {
+    parts.push(`<div class="banner">${result.you ? "You won!" : result.winner ? `${esc(result.winner)} won` : "No one won"}<small>back in the lobby</small></div>`);
+  }
+  overlay.innerHTML = parts.join("");
 }
 
 // `&lobby` puts this page in the lobby with everyone else who opened it,

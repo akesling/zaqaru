@@ -145,3 +145,30 @@ test("a server whose page goes ends its match for the rest", () => {
   assert.deepEqual(bob.links, []);
   assert.deepEqual(bob.agent.view().everyone.map((p) => p.name), ["bob"]);
 });
+
+test("a match's frags are told by name, and its winner by everyone", () => {
+  const { all, tick } = pages(["ann", "bob", "cy"], 3, { ready: true });
+  const [ann, bob, cy] = all;
+  tick();
+  tick();
+  ann.serial += "doom: waiting\n";
+  tick();
+  for (const [i, page] of all.entries()) page.serial += `doom: launched\ndoom: player ${i + 1}\n`;
+  tick();
+  // bob kills cy; ann's board, like every board in the game, says so.
+  for (const page of all) page.serial += "doom: frag 2 3\n";
+  cy.serial += "doom: dead\ndoom: left\n";
+  tick();
+  const view = ann.agent.view();
+  assert.deepEqual(view.match.frags.map((f) => [f.killer, f.victim]), [["bob", "cy"]]);
+  assert.equal(view.match.alive, 2);
+  // ann falls into the nukage: no one's frag; bob is the last alive.
+  for (const page of all) page.serial += "doom: frag 0 1\n";
+  ann.serial += "doom: dead\n";
+  tick();
+  for (const page of [ann, bob, cy]) {
+    const result = page.agent.view().result;
+    assert.equal(result?.winner, "bob", `${page.name} hears that bob won`);
+  }
+  assert.equal(bob.agent.view().result.you, true);
+});

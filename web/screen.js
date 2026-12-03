@@ -25,6 +25,12 @@
 // begin 0xf0 to 0xf7, so the board tells the two apart. Movement is sent
 // at most every `MOUSE_MS`, what a packet could not carry kept for the
 // next, so a fast flick is not three bytes a pixel down a 115200-baud line.
+//
+// Full screen (`fullscreen`, the panel's ⛶): the canvas alone, as large as
+// the display takes it at the panel's own shape, the pointer locked to it.
+// Where the browser can keep Esc from itself (the Keyboard Lock API), Esc
+// goes to the board there, and holding it leaves; where it cannot, Esc
+// leaves full screen as it does anywhere.
 
 /// KeyboardEvent.code to set 1 scan codes, extended ones as two bytes.
 const SCAN_CODES = {
@@ -69,7 +75,7 @@ export class ScreenView {
     this.held = new Set();
     this.shown = 0; // frames drawn, and since when, for the rate
     this.since = performance.now();
-    body.innerHTML = `<canvas class="screen-canvas" tabindex="0" title="click, then play: the mouse turns, walks and fires (right button strafes); arrows move, Ctrl or ⌘ fires, Space opens, Alt strafes, Shift runs; Esc lets the mouse go, and again for the menu. Alt-click a pixel to ask where it came from"></canvas>
+    body.innerHTML = `<canvas class="screen-canvas" tabindex="0" title="click, then play: the mouse turns, walks and fires (right button strafes); arrows move, Ctrl or ⌘ fires, Space opens, Alt strafes, Shift runs; Esc lets the mouse go, and again for the menu. ⛶ in the heading fills the display. Alt-click a pixel to ask where it came from"></canvas>
       <div class="dim screen-status">no frame yet</div>`;
     this.canvas = body.querySelector("canvas");
     this.status = body.querySelector(".screen-status");
@@ -86,10 +92,8 @@ export class ScreenView {
       // Alt-click, the pointer free: where that pixel came from, not a game.
       if (event.altKey && this.ask && document.pointerLockElement !== this.canvas) {
         event.preventDefault();
-        const box = this.canvas.getBoundingClientRect();
-        const x = Math.floor(((event.clientX - box.left) / box.width) * this.canvas.width);
-        const y = Math.floor(((event.clientY - box.top) / box.height) * this.canvas.height);
-        return this.ask(x, y);
+        const pixel = this.pixelAt(event.clientX, event.clientY);
+        return pixel && this.ask(...pixel);
       }
       this.canvas.focus();
       if (document.pointerLockElement !== this.canvas) this.canvas.requestPointerLock?.();
@@ -121,12 +125,55 @@ export class ScreenView {
       this.buttons = 0;
       this.moved = [0, 0];
     });
+    document.addEventListener("fullscreenchange", () => {
+      const full = document.fullscreenElement === (this.fullscreenTarget ?? this.canvas);
+      // Esc to the board rather than out of full screen, where that can be
+      // asked for; let go again with the screen.
+      if (full) navigator.keyboard?.lock?.(["Escape"]).catch(() => {});
+      else navigator.keyboard?.unlock?.();
+      this.onfullscreen?.(full);
+    });
     setInterval(() => this.sendMouse(), MOUSE_MS);
     const tick = () => {
       this.poll();
       requestAnimationFrame(tick);
     };
     requestAnimationFrame(tick);
+  }
+
+  /// What fills the display: the canvas, or, set by whoever lays things over
+  /// it (a match's overlay), the element holding both.
+  fullscreenTarget = null;
+
+  /// Whether the browser lets a page fill the screen at all.
+  get canFullscreen() {
+    return Boolean(document.fullscreenEnabled && this.canvas.requestFullscreen);
+  }
+
+  /// Fills the display with the screen, or gives it back. Asked for from a
+  /// click, so the pointer can be locked with it.
+  async fullscreen() {
+    const target = this.fullscreenTarget ?? this.canvas;
+    if (document.fullscreenElement === target) return document.exitFullscreen();
+    try {
+      await target.requestFullscreen({ navigationUI: "hide" });
+    } catch {
+      return; // refused: the screen stays where it is
+    }
+    this.canvas.focus();
+    if (document.pointerLockElement !== this.canvas) this.canvas.requestPointerLock?.();
+  }
+
+  /// The panel's pixel under a point of the window, or null off the
+  /// picture: full screen, the picture is fitted inside the canvas's box,
+  /// with bars beside or above it.
+  pixelAt(clientX, clientY) {
+    const box = this.canvas.getBoundingClientRect();
+    const { width, height } = this.canvas;
+    const scale = Math.min(box.width / width, box.height / height);
+    const x = Math.floor((clientX - box.left - (box.width - width * scale) / 2) / scale);
+    const y = Math.floor((clientY - box.top - (box.height - height * scale) / 2) / scale);
+    return x >= 0 && y >= 0 && x < width && y < height ? [x, y] : null;
   }
 
   key(event, down) {
