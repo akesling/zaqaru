@@ -149,7 +149,7 @@ function describe(container) {
   return { meta, interface: manifest?.paths ?? {} };
 }
 
-async function load({ module: moduleBytes, tape: tapeBytes, snapshot: snapshotBytes, checkpointEvery: every, budget: asked, publish, demo }) {
+async function load({ module: moduleBytes, tape: tapeBytes, snapshot: snapshotBytes, checkpointEvery: every, budget: asked, publish, demo, lan: lanAsked }) {
   const started = performance.now();
   application = null;
   module = await WebAssembly.compile(moduleBytes);
@@ -215,12 +215,18 @@ async function load({ module: moduleBytes, tape: tapeBytes, snapshot: snapshotBy
   // And USB devices the page has been granted, if the browser has WebUSB.
   usb = globalThis.navigator?.usb ? new WebUsb({ onArrival: wake, onChange: (devices) => postMessage({ type: "usb", devices }) }) : null;
   await usb?.refresh();
+  // A LAN for the board's Ethernet, if the page asked for one: this page's
+  // hub, joined to other pages' over iroh. Made before the container boots,
+  // since the board takes its UID from it, which is made of this page's
+  // node id, so that every page's board has a MAC of its own.
+  const lanPort = lanAsked ? await joinLan(lanAsked) : null;
   if (snapshotBytes) {
     const inflating = performance.now();
     const file = decode(await inflate(new Uint8Array(snapshotBytes)));
     inflated = performance.now() - inflating;
     const mounts = MountTable.load(file.mounts, { edge });
     if (usb) mounts.mount(["services", "usb"], usb);
+    if (lanPort) mounts.mount(["services", "ethernet"], lanPort);
     mounts.record();
     observed = mounts.observe();
     live = await Container.continueFrom(module, file, mounts);
@@ -229,7 +235,7 @@ async function load({ module: moduleBytes, tape: tapeBytes, snapshot: snapshotBy
     // The container has run, so its clock and its logs are consulted from
     // here: whatever the file kept of the console is the boot's output.
   } else {
-    const mounts = standardMounts({ seed: null, config: { trace: 1 }, edge });
+    const mounts = standardMounts({ seed: null, config: { trace: 1 }, edge, lan: lanPort });
     if (usb) mounts.mount(["services", "usb"], usb);
     mounts.record();
     observed = mounts.observe();
@@ -488,6 +494,44 @@ const IDLE_MAX_MS = 50; // the longest an idle container is left, whatever it sa
 /// out), so a shorter wait yields the event loop until the deadline rather
 /// than sleep past it.
 let waking = null;
+/// Makes this page's LAN: `host` makes a node and accepts every page that
+/// dials its ticket; anything else is a ticket to dial. Answers the port
+/// the board's Ethernet is granted, and tells the page the ticket and who
+/// is on the LAN as that changes.
+async function joinLan(asked) {
+  const [{ Hub, LanPort, uidOf }, { createNode, IrohLink }] = await Promise.all([import("./lan.js"), import("./lan-iroh.js")]);
+  postMessage({ type: "lan", state: "connecting to a relay" });
+  const node = await createNode();
+  const hub = new Hub();
+  const port = new LanPort(uidOf(node.id()), hub, { onFrame: () => wake() });
+  const peers = new Map(); // remote id -> link
+  const told = (state) => postMessage({ type: "lan", state, ticket: node.ticket(), id: node.id(), peers: [...peers.keys()] });
+  const link = (handle) => {
+    const joined = new IrohLink(handle);
+    const id = handle.remoteId();
+    peers.set(id, joined);
+    hub.attach(joined);
+    told(asked === "host" ? "hosting" : "joined");
+  };
+  if (asked === "host") {
+    told("hosting");
+    (async () => {
+      for (;;) {
+        try {
+          link(await node.accept());
+        } catch (why) {
+          told(`not accepting: ${why}`);
+          return;
+        }
+      }
+    })();
+  } else {
+    told("dialling");
+    link(await node.dial(asked));
+  }
+  return port;
+}
+
 function wake() {
   waking?.();
 }

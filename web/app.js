@@ -410,6 +410,10 @@ worker.onmessage = (event) => {
     return;
   }
   // The USB devices the worker holds for the container: the page's grants.
+  if (message.type === "lan") {
+    showLan(message);
+    return;
+  }
   if (message.type === "usb") {
     granted = message.devices;
     const panel = panels.get("usb");
@@ -2363,7 +2367,7 @@ async function loadFiles(moduleFile, tapeFile, snapshotFile, every) {
   const snapshot = snapshotFile ? await snapshotFile.arrayBuffer() : null;
   const publish = $("publish").value.split(",").map((s) => Number(s.trim())).filter(Boolean);
   const budget = Number($("budget").value) / 100;
-  worker.postMessage({ type: "load", module, tape, snapshot, checkpointEvery: every, budget, publish, demo: webDemo ? { ...webDemo, origin: location.origin, prefix: `/web/virtual/${demoName}/` } : null }, [module, tape, snapshot].filter(Boolean));
+  worker.postMessage({ type: "load", module, tape, snapshot, checkpointEvery: every, budget, publish, lan: params.get("lan"), demo: webDemo ? { ...webDemo, origin: location.origin, prefix: `/web/virtual/${demoName}/` } : null }, [module, tape, snapshot].filter(Boolean));
 }
 $("load").onclick = () => {
   const module = $("module").files[0];
@@ -2444,6 +2448,24 @@ window.zaqaruDebug = {
   },
 };
 
+/// This page's LAN, if it has one: where it stands, who is on it, and for
+/// a page hosting one, the link that brings another page's board onto it.
+function showLan({ state, ticket, peers = [] }) {
+  let bar = $("lan-bar");
+  if (!bar) {
+    bar = document.createElement("div");
+    bar.id = "lan-bar";
+    bar.style.cssText = "padding:6px 12px;font:13px/1.4 ui-monospace,Menlo,monospace;border-bottom:1px solid #8884;display:flex;gap:12px;flex-wrap:wrap;align-items:center";
+    document.body.prepend(bar);
+  }
+  const invite = ticket ? new URL(location.href) : null;
+  invite?.searchParams.set("lan", ticket);
+  bar.innerHTML = `<b>LAN</b> <span>${state}</span>` + (peers.length ? `<span>${peers.length} page${peers.length === 1 ? "" : "s"} joined</span>` : "") + (invite && state === "hosting" ? `<a href="${invite}" target="_blank" rel="noopener">invite link</a> <button type="button" id="lan-copy">copy</button>` : "");
+  $("lan-copy")?.addEventListener("click", () => navigator.clipboard?.writeText(String(invite)));
+}
+
+// `&lan=host` puts a live board's Ethernet on a LAN this page hosts over
+// iroh, and `&lan=TICKET` joins the one a page hosting it shows the ticket of.
 // `?module=…&tape=…` replays from URLs on the same origin; `?module=…&live=8080`
 // runs live with those ports published; `&snapshot=…` starts from a booted
 // container; `&every=…` sets the checkpoint interval, and `&budget=…` the

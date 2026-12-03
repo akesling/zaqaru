@@ -32,9 +32,27 @@ export function uidFor(seat, lan = "zaqaru") {
   return uid;
 }
 
+/// A board's UID made of any name, such as a page's iroh endpoint id: 12
+/// bytes of hash, so that boards whose pages have different names make
+/// different MACs.
+export function uidOf(name) {
+  const uid = new Uint8Array(12);
+  let h = 0x811c9dc5;
+  const bytes = new TextEncoder().encode(name);
+  for (let i = 0; i < 12; i++) {
+    for (const b of bytes) h = Math.imul(h ^ b, 0x01000193) >>> 0;
+    h = Math.imul(h ^ i, 0x01000193) >>> 0;
+    uid[i] = h & 0xff;
+  }
+  return uid;
+}
+
 export class LanPort {
-  constructor(uid, hub = null) {
+  /// `onFrame` is told when a frame arrives, for whoever runs the
+  /// container to wake it: an idle board takes its frames when next run.
+  constructor(uid, hub = null, { onFrame = null } = {}) {
     this.uid = uid;
+    this.onFrame = onFrame;
     this.inbox = [];
     this.hub = null;
     this.sent = 0;
@@ -62,6 +80,7 @@ export class LanPort {
   deliver(frame) {
     this.received++;
     this.inbox.push(frame);
+    this.onFrame?.();
     if (this.inbox.length > INBOX) {
       this.inbox.shift();
       this.dropped++;
