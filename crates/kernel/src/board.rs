@@ -295,6 +295,9 @@ pub struct Board {
     /// [`crate::paths::ETHERNET_TX`]): what the board and the host beside
     /// it sent since the kernel last wrote them out. `None` without a LAN.
     lan: Option<Vec<Vec<u8>>>,
+    /// What `keys` has typed that the keyboard's USART has not had room
+    /// for yet, oldest first.
+    typed: VecDeque<u8>,
     /// Whether the host may have command lines for the bench (see
     /// [`crate::paths::BENCH_RX`]): until it says it has no such grant.
     bench: bool,
@@ -318,6 +321,10 @@ const ARGS_MOST: usize = 1024;
 /// The most frames taken from the LAN each time the board is serviced: a
 /// bound on one service's work, not on the LAN, which keeps the rest.
 const LAN_TAKEN: usize = 64;
+
+/// The most typed bytes the board holds for a keyboard not reading them:
+/// past it, more are dropped, as a keyboard's buffer drops them.
+const TYPED_KEPT: usize = 4096;
 
 /// The most command lines taken from the host each time the board is
 /// serviced.
@@ -798,18 +805,20 @@ impl Board {
                 Ok(())
             }
             "keys" => {
-                let port = self.keyboard.ok_or("the board has no keyboard")?;
+                self.keyboard.ok_or("the board has no keyboard")?;
                 let hex: String = rest.split_whitespace().collect();
                 let bytes = (0..hex.len())
                     .step_by(2)
                     .map(|i| hex.get(i..i + 2).and_then(|b| u8::from_str_radix(b, 16).ok()))
                     .collect::<Option<Vec<u8>>>()
                     .ok_or_else(|| format!("keys `{}`: expected scan codes in hex, `1c 9c`", rest.trim()))?;
-                // A byte the USART is not ready for is lost, as a key typed
-                // at a board not listening is.
-                for byte in bytes {
-                    self.machine.receive(port, byte);
-                }
+                // Sent as a sender that respects RTS sends: no faster than
+                // the board takes them (see `feed`). The page's keys and
+                // mouse come in bursts, and a byte dropped by a full FIFO
+                // turns the rest of a mouse packet into keys.
+                let room = TYPED_KEPT.saturating_sub(self.typed.len());
+                self.typed.extend(bytes.into_iter().take(room));
+                self.feed();
                 Ok(())
             }
             "" => Ok(()),
@@ -841,6 +850,16 @@ impl Board {
         }
         let time = self.machine.time;
         self.hear(time, heard);
+    }
+
+    /// What `keys` has queued for the keyboard's USART, as much of it as the
+    /// USART has room for: the rest waits for the firmware to read.
+    fn feed(&mut self) {
+        let Some(port) = self.keyboard else { return };
+        for _ in 0..self.machine.room(port) {
+            let Some(byte) = self.typed.pop_front() else { break };
+            self.machine.receive(port, byte);
+        }
     }
 
     /// The frames for the LAN since the last asked, if there is a LAN.
@@ -961,6 +980,7 @@ impl Board {
             self.rate = (now, self.machine.time);
             return;
         }
+        self.feed();
         let outcome = match self.speed {
             // Elapsed nanoseconds at so many thousandths are picoseconds.
             Speed::Scaled(permille) => {
@@ -988,6 +1008,7 @@ impl Board {
             self.rate = (now, self.machine.time);
         }
         self.collect();
+        self.feed();
         self.after(outcome);
     }
 
@@ -2626,6 +2647,7 @@ impl<S: crate::abi::Store, M: crate::machine::Machine> crate::syscall::Kernel<'_
             uid,
             lan: uid.map(|_| Vec::new()),
             bench: true,
+            typed: VecDeque::new(),
         }))
     }
 
@@ -2829,6 +2851,7 @@ mod tests {
             uid: None,
             lan: None,
             bench: false,
+            typed: VecDeque::new(),
         }
     }
 

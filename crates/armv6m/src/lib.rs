@@ -1018,6 +1018,12 @@ impl Machine {
 
     /// A byte arriving on USART `port`'s line (0 for USART1): taken if the
     /// receiver is on, and its interrupt raised if enabled.
+    /// How many more bytes USART `port` can take without one landing on a
+    /// full receiver: see [`usart::Usart::room`].
+    pub fn room(&self, port: usize) -> usize {
+        self.bus.soc.room(port)
+    }
+
     pub fn receive(&mut self, port: usize, byte: u8) -> bool {
         let taken = self.bus.soc.receive(port, byte, self.time);
         // The byte is due when its frame has passed.

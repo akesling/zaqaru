@@ -126,6 +126,11 @@ impl Stm32g0 {
         self.usarts.get_mut(port).is_some_and(|usart| usart.receive(byte, now))
     }
 
+    /// See [`crate::usart::Usart::room`]; none on a USART there is not.
+    pub fn room(&self, port: usize) -> usize {
+        self.usarts.get(port).map_or(0, Usart::room)
+    }
+
     /// The time the next byte on a USART's line is due at.
     pub fn due(&self) -> Option<u64> {
         self.usarts.iter().filter_map(Usart::due).min()

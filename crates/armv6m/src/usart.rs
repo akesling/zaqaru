@@ -310,6 +310,17 @@ impl Usart {
         true
     }
 
+    /// How many more bytes the far end may send without one landing on a
+    /// full receiver: the FIFO's room (RDR's, without FIFOEN) less what is
+    /// already on its way. What RTS tells a sender that respects it; none
+    /// while the receiver is off.
+    pub fn room(&self) -> usize {
+        if self.cr1 & (UE | RE) != UE | RE {
+            return 0;
+        }
+        self.depth().saturating_sub(self.received.len() + self.line.len())
+    }
+
     /// Whether the USART's interrupt line is asserted.
     pub fn interrupt(&self) -> bool {
         let isr = self.isr();
@@ -374,6 +385,30 @@ mod tests {
         assert_eq!(u.read(0x1C, false) & RXNE, 0);
         u.advance(2 * frame);
         assert_eq!(u.read(0x24, true), b'b' as u32);
+    }
+
+    #[test]
+    fn a_sender_that_keeps_to_the_room_never_overruns() {
+        let mut u = at_115200();
+        assert_eq!(u.room(), 0, "a receiver that is off takes nothing");
+        u.write(0x00, UE | RE | FIFOEN, 0);
+        assert_eq!(u.room(), FIFO);
+        // Twenty bytes to send, a FIFO of eight, read a byte at a time now
+        // and then: sent only as there is room, none is lost.
+        let (mut sent, mut read, mut now) = (0u8, Vec::new(), 0u64);
+        while read.len() < 20 {
+            while sent < 20 && u.room() > 0 {
+                u.receive(sent, now);
+                sent += 1;
+            }
+            now += 1 << 30;
+            u.advance(now);
+            if u.read(0x1C, false) & RXNE != 0 {
+                read.push(u.read(0x24, true) as u8);
+            }
+            assert_eq!(u.read(0x1C, false) & ORE, 0, "no overrun");
+        }
+        assert_eq!(read, (0..20).collect::<Vec<u8>>());
     }
 
     #[test]
