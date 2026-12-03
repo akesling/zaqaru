@@ -7,7 +7,7 @@ export const demos={
  django:{name:'Django',module:'./demo/hello-django.wasm',snapshot:'./demo/hello-django.snapshot',port:80,stripPrefix:true,path:''},
  jupyter:{name:'Jupyter Notebook',module:'./demo/jupyter/jupyter.wasm',snapshot:'./demo/jupyter/jupyter.snapshot',port:8888,token:'zaqaru-demo',path:'notebooks/Welcome.ipynb'},
  hubris:{name:'Hubris',module:'./demo/hubris/hubris.wasm',port:80,terminal:80},
- doom:{name:'Doom',module:'./demo/doom/doom.wasm',port:80,terminal:80},
+ doom:{name:'Doom',module:'./demo/doom/doom.wasm',port:80,terminal:80,screen:true},
 };
 // `ready_` is called once the application has drawn what it is for.
 export async function mountApplication(worker,name,ready_=()=>{}){

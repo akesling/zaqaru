@@ -92,6 +92,17 @@
   body.opening.bench #panels > #memory { display: block; flex: 1 1 100%; }
   body.opening.bench #panels > #screen:not([hidden]) { display: block; flex: 1 1 100%; }
   #screen { max-height: none; resize: none; }
+  /* The bench revealed a layer at a time (see `reveal` in app.js): the game
+     alone; then the board, its memory as the game writes it; then the bench,
+     the machine and Humility at the probe; then all of zaqaru. */
+  body.opening.bench.reveal-game #panels > :not(#screen) { display: none !important; }
+  body.opening.bench.reveal-board #panels > #terminal, body.opening.bench.reveal-board #panels > .panel[data-pattern="usb"] { display: none !important; }
+  body.opening.bench.reveal-game #panels > #screen:not([hidden]) { max-width: 72em; margin: 0 auto; }
+  #reveal { position: sticky; top: 0; z-index: 5; display: none; gap: 10px; justify-content: center; align-items: center; padding: 6px 10px; font-size: 13px; background: var(--bg, #111); border-bottom: 1px solid #8884; }
+  body.bench #reveal { display: flex; }
+  #reveal button { font: inherit; padding: 4px 12px; border-radius: 6px; border: 1px solid #8886; background: transparent; color: inherit; cursor: pointer; }
+  #reveal button.next { background: var(--accent, #4a8); color: #000; border-color: transparent; font-weight: 600; }
+  #reveal .where { opacity: .75; }
   /* Play: a player's page, not a debugger's — the LAN, the lobby and the
      board's screen, large, and nothing else (&play). */
   body.play header, body.play #timeline, body.play #events-panel { display: none !important; }
@@ -470,6 +481,7 @@
 </style>
 </head>
 <body>
+<nav id="reveal"><span class="where"></span><button type="button" class="back">← the game</button><button type="button" class="next"></button></nav>
 <header>
   <label>demo <select id="demo"><option value="">Custom</option><option value="django">Django</option><option value="jupyter">Jupyter Notebook</option><option value="hubris">Hubris</option><option value="doom">Doom</option></select></label>
   <button id="reset" title="Reload the snapshot; discards guest changes">reset</button>
