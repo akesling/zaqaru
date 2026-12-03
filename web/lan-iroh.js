@@ -31,9 +31,10 @@ function load() {
 }
 
 /// A node bound to n0's relays, once it has a home relay to be reached at.
-export async function createNode() {
+/// A node, on `relay` (a URL) if given, else on n0's public relays.
+export async function createNode(relay = null) {
   await load();
-  return LanNode.create();
+  return LanNode.create(relay ?? undefined);
 }
 
 export class IrohLink {

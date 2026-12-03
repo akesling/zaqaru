@@ -149,7 +149,7 @@ function describe(container) {
   return { meta, interface: manifest?.paths ?? {} };
 }
 
-async function load({ module: moduleBytes, tape: tapeBytes, snapshot: snapshotBytes, checkpointEvery: every, budget: asked, publish, demo, lan: lanAsked, lobby: lobbyAsked }) {
+async function load({ module: moduleBytes, tape: tapeBytes, snapshot: snapshotBytes, checkpointEvery: every, budget: asked, publish, demo, lan: lanAsked, lobby: lobbyAsked, relay }) {
   const started = performance.now();
   application = null;
   module = await WebAssembly.compile(moduleBytes);
@@ -220,7 +220,7 @@ async function load({ module: moduleBytes, tape: tapeBytes, snapshot: snapshotBy
   // since the board takes its UID from it, which is made of this page's
   // node id, so that every page's board has a MAC of its own.
   // A lobby is on a LAN: the hosting page's, or the one its ticket names.
-  const lan = lanAsked || lobbyAsked?.join ? await joinLan(lobbyAsked?.join ?? lanAsked) : null;
+  const lan = lanAsked || lobbyAsked?.join ? await joinLan(lobbyAsked?.join ?? lanAsked, relay) : null;
   const lanPort = lan?.port ?? null;
   const bench = lobbyAsked ? new (await import("./lobby.js")).BenchPort({ onLine: () => wake() }) : null;
   if (snapshotBytes) {
@@ -503,10 +503,10 @@ let waking = null;
 /// dials its ticket; anything else is a ticket to dial. Answers the port
 /// the board's Ethernet is granted, and tells the page the ticket and who
 /// is on the LAN as that changes.
-async function joinLan(asked) {
+async function joinLan(asked, relay = null) {
   const [{ Hub, LanPort, uidOf }, { createNode, IrohLink }] = await Promise.all([import("./lan.js"), import("./lan-iroh.js")]);
   postMessage({ type: "lan", state: "connecting to a relay" });
-  const node = await createNode();
+  const node = await createNode(relay);
   const hub = new Hub();
   const port = new LanPort(uidOf(node.id()), hub, { onFrame: () => wake() });
   const peers = new Map(); // remote id -> link

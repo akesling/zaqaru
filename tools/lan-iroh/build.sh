@@ -2,6 +2,12 @@
 # Builds the iroh bridge to web/lan-iroh/: an ES module, lan_iroh.js, and
 # the wasm it loads, for the browser and for Node 22+.
 #
+#   ZAQARU_RELAY=https://relay.example.com tools/lan-iroh/build.sh
+#
+# ZAQARU_RELAY compiles in the relay every page connects to: a deployment's
+# own. Without it the build uses n0's public relays, which are for
+# development. A page's &relay=URL overrides it.
+#
 # Needs the wasm32-unknown-unknown target, wasm-bindgen-cli at the version
 # Cargo.toml pins, and a clang that can target wasm32: ring compiles C,
 # and Apple's clang has no wasm backend. wasm-opt is used when present.
@@ -28,6 +34,7 @@ if [ -z "${CC_wasm32_unknown_unknown:-}" ]; then
 fi
 
 rustup target add wasm32-unknown-unknown >/dev/null 2>&1 || true
+echo "lan-iroh: relay ${ZAQARU_RELAY:-n0 public relays (development)}"
 (cd "$here" && cargo build --release --target wasm32-unknown-unknown)
 
 rm -rf "$out"

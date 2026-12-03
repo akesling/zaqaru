@@ -2371,7 +2371,7 @@ async function loadFiles(moduleFile, tapeFile, snapshotFile, every) {
   const snapshot = snapshotFile ? await snapshotFile.arrayBuffer() : null;
   const publish = $("publish").value.split(",").map((s) => Number(s.trim())).filter(Boolean);
   const budget = Number($("budget").value) / 100;
-  worker.postMessage({ type: "load", module, tape, snapshot, checkpointEvery: every, budget, publish, lan: params.get("lan"), lobby: params.get("lobby") ? { join: params.get("lobby"), name: params.get("name"), size: Number(params.get("quad")) || 4 } : null, demo: webDemo ? { ...webDemo, origin: location.origin, prefix: `/web/virtual/${demoName}/` } : null }, [module, tape, snapshot].filter(Boolean));
+  worker.postMessage({ type: "load", module, tape, snapshot, checkpointEvery: every, budget, publish, lan: params.get("lan"), relay: params.get("relay"), lobby: params.get("lobby") ? { join: params.get("lobby"), name: params.get("name"), size: Number(params.get("quad")) || 4 } : null, demo: webDemo ? { ...webDemo, origin: location.origin, prefix: `/web/virtual/${demoName}/` } : null }, [module, tape, snapshot].filter(Boolean));
 }
 $("load").onclick = () => {
   const module = $("module").files[0];
@@ -2490,6 +2490,8 @@ function showLobby({ name, state, match, lobby }) {
   panel.innerHTML = `<b>LOBBY</b> ${esc(name)} — ${doing}${match ? ` in ${esc(match.id)} as ${match.role}` : ""}<div>queue (matches of ${lobby?.size ?? "?"}): ${queue}</div>${matches}`;
 }
 
+// `&relay=URL` puts this page's iroh node on that relay rather than the one
+// the build compiled in (see tools/lan-iroh/build.sh).
 // `&lobby=host` makes this page the lobby's matchmaker and its LAN's host;
 // `&lobby=TICKET` joins one; `&name=` names the player and `&quad=N` sets
 // the players a match (4).

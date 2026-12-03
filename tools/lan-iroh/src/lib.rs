@@ -47,6 +47,14 @@ fn js_err(err: impl std::fmt::Display) -> JsError {
     JsError::new(&err.to_string())
 }
 
+/// The relay this build connects to, compiled in from `ZAQARU_RELAY` at
+/// build time (see build.sh): a deployment's own, shared relay. Without
+/// it, n0's public relays, which are for development only.
+const RELAY: Option<&str> = match option_env!("ZAQARU_RELAY") {
+    Some(url) if !url.is_empty() => Some(url),
+    _ => None,
+};
+
 /// An iroh endpoint for one page's side of the LAN.
 #[wasm_bindgen]
 pub struct LanNode {
@@ -55,14 +63,19 @@ pub struct LanNode {
 
 #[wasm_bindgen]
 impl LanNode {
-    /// Binds an endpoint with n0's relays and address lookup, and waits
-    /// until it has a home relay, so that its ticket names one.
-    pub async fn create() -> Result<LanNode, JsError> {
-        let endpoint = Endpoint::builder(presets::N0)
-            .alpns(vec![ALPN.to_vec()])
-            .bind()
-            .await
-            .map_err(js_err)?;
+    /// Binds an endpoint with n0's address lookup and a relay: `relay` if
+    /// given (`https://relay.example.com`), else the one this build was
+    /// made for (RELAY), else n0's public relays; and waits until it has a
+    /// home relay, so that its ticket names one. Every page on a LAN has to
+    /// reach the relay the others are on.
+    pub async fn create(relay: Option<String>) -> Result<LanNode, JsError> {
+        let mut builder = Endpoint::builder(presets::N0).alpns(vec![ALPN.to_vec()]);
+        let relay = relay.filter(|r| !r.trim().is_empty()).or(RELAY.map(str::to_string));
+        if let Some(relay) = relay {
+            let url = relay.trim().parse::<RelayUrl>().map_err(js_err)?;
+            builder = builder.relay_mode(iroh::endpoint::RelayMode::custom([url]));
+        }
+        let endpoint = builder.bind().await.map_err(js_err)?;
         endpoint.online().await;
         Ok(LanNode { endpoint })
     }

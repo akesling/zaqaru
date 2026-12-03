@@ -4,6 +4,7 @@
 //
 //   node web/lan-browser-test.mjs hubris <hubris.wasm> [--binary chrome]
 //   node web/lan-browser-test.mjs doom <server.wasm> <client.wasm> [--seconds 90] [--shots DIR]
+//   node web/lan-browser-test.mjs lobby <doom.wasm> [--pages 3] [--quad 2] [--seconds 600] [--shots DIR]
 //
 // Modules are paths under web/, as the page loads them (demo/hubris.wasm). `hubris`:
 // the first tab's bench pings, and both boards answer it. `doom`: the
@@ -110,6 +111,56 @@ async function until(what, test, limit) {
 
 const firstModule = modules[0];
 const secondModule = modules[1] ?? modules[0];
+if (scenario === "lobby") {
+  // Pages in a lobby, all on the same firmware: the first hosts it, the
+  // rest join from its invite link. In matches of `--quad` (2), with three
+  // pages one always waits; the lobby has to make matches, launch them,
+  // and take players back to the queue and into later matches.
+  const pages = Number(option("pages", 3));
+  const quad = Number(option("quad", 2));
+  const names = ["ann", "bob", "cy", "dee", "eve"];
+  const lobbyPage = (join, name) => `${origin}/web/?module=${encodeURIComponent(firstModule)}&live=80&terminal=80&lobby=${encodeURIComponent(join)}&name=${name}&quad=${quad}`;
+  const tabs = [await tab(lobbyPage("host", names[0]))];
+  const invite = await until("an invite link", () => tabs[0].evaluate(`document.querySelector("#lan-bar a")?.href ?? null`), 60_000);
+  check("the first page hosts a lobby and shows an invite link", invite !== null, consoleLines.join("\n"));
+  if (!invite) finish();
+  const ticket = new URL(invite).searchParams.get("lobby");
+  for (let i = 1; i < pages; i++) tabs.push(await tab(lobbyPage(ticket, names[i])));
+  const panel = (t) => t.evaluate(`document.querySelector("#lobby-panel")?.innerText ?? ""`);
+  const queued = await until("every page in the lobby", async () => {
+    const text = await panel(tabs[0]);
+    return names.slice(0, pages).every((n) => text.includes(n)) ? text : null;
+  }, 120_000);
+  check("the host's lobby lists every page", queued !== null, await panel(tabs[0]));
+  // Watch the matches go by, as each page's panel tells them.
+  const seen = new Set();
+  const playing = new Set();
+  const from = Date.now();
+  while (Date.now() - from < seconds * 1000 && seen.size < 3) {
+    for (const [i, t] of tabs.entries()) {
+      const text = await panel(t);
+      for (const [, id] of text.matchAll(/\b(m\d+)\b/g)) seen.add(id);
+      if (/— playing in (m\d+)/.test(text)) playing.add(`${names[i]} ${text.match(/— playing in (m\d+)/)[1]}`);
+    }
+    await sleep(2000);
+  }
+  console.log(`matches seen: ${[...seen].join(", ")}; playing: ${[...playing].join(", ")}`);
+  check("pages play in a match", playing.size >= quad, [...playing].join(", "));
+  check("the lobby makes later matches as players come back", seen.size >= 3, [...seen].join(", "));
+  const players = new Set([...playing].map((p) => p.split(" ")[0]));
+  check("every page gets to play", players.size === pages, [...players].join(", "));
+  if (shots) {
+    mkdirSync(shots, { recursive: true });
+    for (const [i, t] of tabs.entries()) {
+      writeFileSync(join(shots, `lobby-${names[i]}.txt`), await panel(t));
+      const data = await t.evaluate(`document.querySelector("#screen canvas")?.toDataURL("image/png") ?? null`);
+      if (data) writeFileSync(join(shots, `lobby-${names[i]}.png`), Buffer.from(data.split(",")[1], "base64"));
+    }
+    console.log(`panels and screens saved in ${shots}`);
+  }
+  finish();
+}
+
 const page = (module, lan) => `${origin}/web/?module=${encodeURIComponent(module)}&live=80&terminal=80&lan=${encodeURIComponent(lan)}`;
 const host = await tab(page(firstModule, "host"));
 const invite = await until("an invite link", () => host.evaluate(`document.querySelector("#lan-bar a")?.href ?? null`), 60_000);

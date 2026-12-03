@@ -83,11 +83,14 @@ while (performance.now() - began < seconds * 1000) {
     page.retired = page.container.value("statistics").retired;
     if (turn.kind === KIND.FINISHED) throw `${page.name}'s container exited ${turn.status}`;
     wait = turn.kind === KIND.IDLE ? Math.min(wait, Math.max(turn.wait, 1)) : 0;
+    // Each page's agent as soon as its board has had its turn: in one
+    // thread, a turn of several boards' catching up can take seconds, and
+    // an agent unheard for long is taken for a page that has gone.
+    page.agent.tick();
   }
   await (wait > 0 ? sleep(wait) : new Promise(setImmediate));
   if (performance.now() - ticked >= 500) {
     ticked = performance.now();
-    for (const page of pages) page.agent.tick();
     const now = JSON.stringify([pages[0].agent.lobby?.queue ?? [], pages[0].agent.lobby?.matches ?? []]);
     if (now !== lobby) {
       lobby = now;

@@ -31,6 +31,17 @@ frames back from boards it has never been told exist.
 Build the bridge once: `tools/lan-iroh/build.sh`. It needs Homebrew's LLVM
 for ring's C.
 
+The relay every page connects to is compiled in:
+
+```sh
+ZAQARU_RELAY=https://relay.example.com tools/lan-iroh/build.sh
+```
+
+That should be a deployment's own shared relay. A build without it uses
+n0's public relays, which are for development and hobby use only. A page's
+`&relay=URL` overrides the compiled-in relay, and invite links carry it
+along.
+
 Under Node:
 
 ```sh
