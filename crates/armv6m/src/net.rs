@@ -73,15 +73,23 @@ pub struct Peer {
     pub board: Option<([u8; 6], [u8; 16])>,
     /// Whether this host has introduced itself to that board.
     introduced: bool,
+    /// The other boards it has heard on a LAN, and whether it has
+    /// introduced itself to each.
+    pub neighbours: Vec<([u8; 6], [u8; 16], bool)>,
 }
 
 impl Default for Peer {
     fn default() -> Self {
-        Peer { mac: MAC, ip: link_local(MAC), board: None, introduced: false }
+        Peer { mac: MAC, ip: link_local(MAC), board: None, introduced: false, neighbours: Vec::new() }
     }
 }
 
 impl Peer {
+    /// A host with its own MAC, for a LAN with more than one of them on it.
+    pub fn with_mac(mac: [u8; 6]) -> Peer {
+        Peer { mac, ip: link_local(mac), board: None, introduced: false, neighbours: Vec::new() }
+    }
+
     fn destination(&self) -> ([u8; 6], [u8; 16]) {
         self.board.unwrap_or((ALL_NODES_MAC, ALL_NODES))
     }
@@ -91,15 +99,22 @@ impl Peer {
     fn sending(&mut self, frame: Vec<u8>) -> Vec<Vec<u8>> {
         let mut frames = Vec::with_capacity(2);
         if let (Some((mac, ip)), false) = (self.board, self.introduced) {
-            let mut ns = vec![135, 0, 0, 0, 0, 0, 0, 0];
-            ns.extend_from_slice(&ip);
-            ns.extend_from_slice(&[1, 1]);
-            ns.extend_from_slice(&self.mac);
-            frames.push(self.ipv6(mac, ip, ICMPV6, ns));
+            frames.push(self.introduction(mac, ip));
             self.introduced = true;
         }
         frames.push(frame);
         frames
+    }
+
+    /// A neighbour solicitation for `ip`, carrying this host's MAC: how a
+    /// host makes itself known before its first packet to a node, which
+    /// would otherwise drop its first answer while it asks.
+    fn introduction(&self, mac: [u8; 6], ip: [u8; 16]) -> Vec<u8> {
+        let mut ns = vec![135, 0, 0, 0, 0, 0, 0, 0];
+        ns.extend_from_slice(&ip);
+        ns.extend_from_slice(&[1, 1]);
+        ns.extend_from_slice(&self.mac);
+        self.ipv6(mac, ip, ICMPV6, ns)
     }
 
     /// A UDP datagram to the board's `port`, as the frames that carry it.
@@ -123,6 +138,42 @@ impl Peer {
         let (mac, ip) = self.destination();
         let frame = self.ipv6(mac, ip, ICMPV6, icmp);
         self.sending(frame)
+    }
+
+    /// An echo request to the board and to every other board heard on the
+    /// LAN, each introduced to first, as `ping` introduces to the board:
+    /// on a LAN, how to see who is there.
+    pub fn ping_each(&mut self, sequence: u16) -> Vec<Vec<u8>> {
+        let mut frames = self.ping(sequence);
+        let mut icmp = vec![128, 0, 0, 0, 0x5A, 0x51];
+        icmp.extend_from_slice(&sequence.to_be_bytes());
+        icmp.extend_from_slice(b"zaqaru");
+        for n in 0..self.neighbours.len() {
+            let (mac, ip, introduced) = self.neighbours[n];
+            if !introduced {
+                frames.push(self.introduction(mac, ip));
+                self.neighbours[n].2 = true;
+            }
+            frames.push(self.ipv6(mac, ip, ICMPV6, icmp.clone()));
+        }
+        frames
+    }
+
+    /// A frame from elsewhere on the LAN than this host's own board:
+    /// answered and heard as one from the board is, but not learned from,
+    /// so that the board this host sends to stays the one beside it.
+    pub fn receive_from_lan(&mut self, frame: &[u8]) -> (Vec<Vec<u8>>, Vec<Heard>) {
+        let (board, introduced) = (self.board, self.introduced);
+        let answered = self.receive(frame);
+        (self.board, self.introduced) = (board, introduced);
+        if let Some(packet) = Packet::parse(frame) {
+            let known = self.neighbours.iter().any(|&(mac, ..)| mac == packet.source_mac);
+            let host = packet.source_mac[0..3] == MAC[0..3];
+            if packet.source[0..2] == [0xFE, 0x80] && !known && !host && Some(packet.source_mac) != self.board.map(|b| b.0) {
+                self.neighbours.push((packet.source_mac, packet.source, false));
+            }
+        }
+        answered
     }
 
     /// A frame from the board: what to send back, and what was heard.
@@ -305,5 +356,39 @@ mod tests {
         assert_eq!(&ns.body[24..32], &[1, 1, 0x02, 0x00, 0x5A, 0x51, 0x00, 0x01], "carrying the host's MAC");
         assert_eq!(checksum(&ns.source, &ns.destination, ICMPV6, ns.body), 0xFFFF);
         assert_eq!(host.ping(3).len(), 1, "once");
+    }
+
+    #[test]
+    fn a_frame_from_the_lan_is_answered_but_not_learned_from() {
+        let mut host = Peer::with_mac([0x02, 0x00, 0x5A, 1, 2, 3]);
+        let mine = ([0x0E, 1, 2, 3, 4, 5], link_local([0x0E, 1, 2, 3, 4, 5]));
+        host.board = Some(mine);
+        // Another board on the LAN asks who has this host's address.
+        let other = Peer::with_mac([0x0E, 9, 9, 9, 9, 9]);
+        let mut ns = vec![135, 0, 0, 0, 0, 0, 0, 0];
+        ns.extend_from_slice(&host.ip);
+        let (replies, _) = host.receive_from_lan(&other.ipv6([0x33, 0x33, 0xFF, 1, 2, 3], host.ip, ICMPV6, ns));
+        assert_eq!(Packet::parse(&replies[0]).unwrap().destination, other.ip, "answered");
+        assert_eq!(host.board, Some(mine), "still sending to its own board");
+    }
+
+    #[test]
+    fn a_ping_on_a_lan_goes_to_each_board_heard_there_introduced_first() {
+        let mut host = Peer::with_mac([0x02, 0x00, 0x5A, 1, 2, 3]);
+        let other = Peer::with_mac([0x0E, 9, 9, 9, 9, 9]);
+        let mut ns = vec![135, 0, 0, 0, 0, 0, 0, 0];
+        ns.extend_from_slice(&[0xFF; 16]);
+        host.receive_from_lan(&other.ipv6([0x33, 0x33, 0, 0, 0, 1], ALL_NODES, ICMPV6, ns));
+        // And another host like this one, which is not a board.
+        let beside = Peer::with_mac([0x02, 0x00, 0x5A, 7, 7, 7]);
+        host.receive_from_lan(&beside.ipv6([0x33, 0x33, 0, 0, 0, 1], ALL_NODES, ICMPV6, vec![133, 0, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(host.neighbours, [(other.mac, other.ip, false)]);
+        let frames = host.ping_each(1);
+        // To all nodes for its own board, not yet heard; then the other
+        // board, introduced and pinged.
+        assert_eq!(frames.len(), 3);
+        let (ns, echo) = (Packet::parse(&frames[1]).unwrap(), Packet::parse(&frames[2]).unwrap());
+        assert_eq!((ns.body[0], ns.destination, echo.body[0], echo.destination), (135, other.ip, 128, other.ip));
+        assert_eq!(host.ping_each(2).len(), 2, "introduced once");
     }
 }

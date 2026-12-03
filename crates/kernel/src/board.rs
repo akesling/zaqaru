@@ -288,6 +288,13 @@ pub struct Board {
     /// The USART a keyboard is wired to, as `keys` types on it (0 for
     /// USART1).
     pub keyboard: Option<usize>,
+    /// The chip's UID, if a LAN gave it one: given again to whatever part
+    /// goes on the bench next.
+    uid: Option<[u8; 12]>,
+    /// The frames for the LAN, when one is granted (see
+    /// [`crate::paths::ETHERNET_TX`]): what the board and the host beside
+    /// it sent since the kernel last wrote them out. `None` without a LAN.
+    lan: Option<Vec<Vec<u8>>>,
 }
 
 /// How many trace records the board keeps, and serves at a time.
@@ -296,6 +303,19 @@ const TRACE_SERVED: usize = 5_000;
 
 /// How many of what the host heard the board keeps.
 const HEARD_KEPT: usize = 16;
+
+/// The most frames taken from the LAN each time the board is serviced: a
+/// bound on one service's work, not on the LAN, which keeps the rest.
+const LAN_TAKEN: usize = 64;
+
+/// The host beside the board: on a LAN, with a MAC of its own made of the
+/// board's UID, since every board's host would otherwise share one.
+fn host_for(uid: Option<[u8; 12]>) -> armv6m::net::Peer {
+    let Some(uid) = uid else { return armv6m::net::Peer::default() };
+    let hash = uid.iter().fold(0x811c_9dc5u32, |h, &b| (h ^ b as u32).wrapping_mul(0x0100_0193));
+    let [a, b, c, _] = hash.to_be_bytes();
+    armv6m::net::Peer::with_mac([0x02, 0x00, 0x5A, a, b, c])
+}
 
 /// The debugger connected to the probe.
 struct Client {
@@ -636,6 +656,9 @@ impl Board {
                     if let Some(nor) = &self.nor {
                         machine.attach_nor(nor.clone())?;
                     }
+                    if let Some(uid) = self.uid {
+                        machine.set_uid(uid)?;
+                    }
                     for line in &self.wiring {
                         let wired = armv6m::devices::Wiring::parse(line).and_then(|w| machine.attach(w));
                         if let Err(why) = wired {
@@ -647,7 +670,7 @@ impl Board {
                 self.chip = part.name.to_string();
                 self.image = "(erased)".to_string();
                 self.leds = Led::of(part.name).into_iter().map(|led| (led, None)).collect();
-                self.host = armv6m::net::Peer::default();
+                self.host = host_for(self.uid);
                 self.heard.clear();
                 self.multicast = 0;
                 self.last_multicast = None;
@@ -691,7 +714,8 @@ impl Board {
             }
             "ping" => {
                 self.pings = self.pings.wrapping_add(1);
-                let frames = self.host.ping(self.pings);
+                // On a LAN, every board the host has heard there too.
+                let frames = if self.lan.is_some() { self.host.ping_each(self.pings) } else { self.host.ping(self.pings) };
                 self.send_frames(frames)
             }
             "speed" | "pause" | "resume" | "advance" => self.clock_command(verb, rest.trim()).map(|_| ()),
@@ -759,11 +783,50 @@ impl Board {
     /// Frames onto the board's Ethernet, from the host.
     fn send_frames(&mut self, frames: Vec<Vec<u8>>) -> Result<(), String> {
         for frame in frames {
+            if let Some(lan) = &mut self.lan {
+                lan.push(frame.clone());
+            }
             if !self.machine.deliver(frame) {
                 return Err(format!("the {} has no Ethernet", self.chip));
             }
         }
         Ok(())
+    }
+
+    /// A frame from the LAN: it reaches the board's Ethernet and the host
+    /// beside it, as frames on a hub do, and whatever the host answers goes
+    /// back out onto the LAN.
+    pub(crate) fn from_lan(&mut self, frame: Vec<u8>) {
+        let (replies, heard) = self.host.receive_from_lan(&frame);
+        self.machine.deliver(frame);
+        if let Some(lan) = &mut self.lan {
+            lan.extend(replies);
+        }
+        let time = self.machine.time;
+        self.hear(time, heard);
+    }
+
+    /// The frames for the LAN since the last asked, if there is a LAN.
+    pub(crate) fn to_lan(&mut self) -> Option<Vec<Vec<u8>>> {
+        self.lan.as_mut().map(std::mem::take)
+    }
+
+    /// What the host heard, as console lines and the board's `heard`.
+    fn hear(&mut self, time: u64, heard: Vec<armv6m::net::Heard>) {
+        for heard in heard {
+            if let armv6m::net::Heard::Udp { multicast: true, .. } = heard {
+                self.multicast += 1;
+                self.last_multicast = Some(heard_line(&heard));
+                continue;
+            }
+            self.heard_count += 1;
+            let line = heard_line(&heard);
+            self.console.push(format!("[board {:>10.3} ms] the host heard {line}", self.ms(time)));
+            self.heard.push_back((self.heard_count, line));
+            if self.heard.len() > HEARD_KEPT {
+                self.heard.pop_front();
+            }
+        }
     }
 
     /// The board's clock, from a command's verb and what follows it:
@@ -985,23 +1048,14 @@ impl Board {
                 // What the board sends reaches the host, which may answer.
                 Event::Frame { time, frame } => {
                     let (replies, heard) = self.host.receive(&frame);
+                    if let Some(lan) = &mut self.lan {
+                        lan.push(frame);
+                        lan.extend(replies.iter().cloned());
+                    }
                     for reply in replies {
                         self.machine.deliver(reply);
                     }
-                    for heard in heard {
-                        if let armv6m::net::Heard::Udp { multicast: true, .. } = heard {
-                            self.multicast += 1;
-                            self.last_multicast = Some(heard_line(&heard));
-                            continue;
-                        }
-                        self.heard_count += 1;
-                        let line = heard_line(&heard);
-                        self.console.push(format!("[board {:>10.3} ms] the host heard {line}", self.ms(time)));
-                        self.heard.push_back((self.heard_count, line));
-                        if self.heard.len() > HEARD_KEPT {
-                            self.heard.pop_front();
-                        }
-                    }
+                    self.hear(time, heard);
                 }
                 Event::Fault { time, pc, fault, mode, privileged } => {
                     self.faults += 1;
@@ -2342,8 +2396,22 @@ impl<S: crate::abi::Store, M: crate::machine::Machine> crate::syscall::Kernel<'_
         if !input.is_empty() {
             board.converse(&input);
         }
+        // What the LAN has for the board, before it runs on; then, after,
+        // what the board said to it.
+        if board.lan.is_some() {
+            for _ in 0..LAN_TAKEN {
+                let mut frame = Vec::new();
+                match self.store.read(crate::paths::ETHERNET_RX, &mut frame) {
+                    crate::abi::StoreOutcome::Present if !frame.is_empty() => board.from_lan(frame),
+                    _ => break,
+                }
+            }
+        }
         if let Some(now) = self.monotonic() {
             board.advance(now);
+        }
+        for frame in board.to_lan().unwrap_or_default() {
+            self.store.write(crate::paths::ETHERNET_TX, &frame);
         }
         let moved = self.flush_debugger(board);
         self.hang_up_if_gone(board);
@@ -2423,6 +2491,17 @@ impl<S: crate::abi::Store, M: crate::machine::Machine> crate::syscall::Kernel<'_
                 self.board_says(&format!("board: {line}: {why}"));
             }
         }
+        // A LAN, if one is granted, says who this board is on it.
+        let mut uid = Vec::new();
+        let uid: Option<[u8; 12]> = match self.store.read(crate::paths::ETHERNET_UID, &mut uid) {
+            crate::abi::StoreOutcome::Present => uid.as_slice().try_into().ok(),
+            _ => None,
+        };
+        if let Some(given) = uid {
+            if let Err(why) = machine.set_uid(given) {
+                self.board_says(&format!("board: the LAN's uid: {why}"));
+            }
+        }
         let (address, port) = configuration.probe;
         let probe = Address::Inet { address, port };
         let listener = {
@@ -2479,7 +2558,7 @@ impl<S: crate::abi::Store, M: crate::machine::Machine> crate::syscall::Kernel<'_
             console: Vec::new(),
             usb_probe: Probe::default(),
             usb_responses: VecDeque::new(),
-            host: armv6m::net::Peer::default(),
+            host: host_for(uid),
             heard: VecDeque::new(),
             heard_count: 0,
             pings: 0,
@@ -2489,6 +2568,8 @@ impl<S: crate::abi::Store, M: crate::machine::Machine> crate::syscall::Kernel<'_
             last_multicast: None,
             nor,
             keyboard: configuration.keyboard,
+            uid,
+            lan: uid.map(|_| Vec::new()),
         }))
     }
 
@@ -2689,6 +2770,8 @@ mod tests {
             last_multicast: None,
             nor: None,
             keyboard: None,
+            uid: None,
+            lan: None,
         }
     }
 

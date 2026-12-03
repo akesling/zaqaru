@@ -51,7 +51,7 @@ pub const AXI_SRAM_BASE: u32 = 0x2400_0000;
 /// algorithm reads to know the part.
 const G0_FLASHSIZE: usize = 0x75E0;
 /// An H7's UID and FLASH_SIZE, in its system memory.
-const H7_UID: usize = 0x1_E800;
+pub(crate) const H7_UID: usize = 0x1_E800;
 const H7_FLASHSIZE: usize = 0x1_E880;
 
 /// Nothing answered: a bus fault.

@@ -60,6 +60,16 @@ pub const NET_EVENTS: &[&[u8]] = &[b"iso", b"net", b"events"];
 /// has the board's probe, if it has a board, and no other device.
 pub const USB: &[&[u8]] = &[b"services", b"usb"];
 
+/// Where a LAN is granted to the board's Ethernet: a granted service, as
+/// USB is. `uid` answers the 12 bytes of the chip's UID, so that each board
+/// on the LAN makes a MAC of its own; `tx` takes each frame the board (or
+/// the host beside it) sends; `rx` answers one frame from the LAN, or
+/// absent when there is none. With nothing here the cable ends at the host
+/// beside the board, as it always has.
+pub const ETHERNET_UID: &[&[u8]] = &[b"services", b"ethernet", b"uid"];
+pub const ETHERNET_TX: &[&[u8]] = &[b"services", b"ethernet", b"tx"];
+pub const ETHERNET_RX: &[&[u8]] = &[b"services", b"ethernet", b"rx"];
+
 /// Kernel diagnostics. Distinct from guest stderr on purpose: a container's
 /// own output and the kernel's complaints about it must never be interleaved
 /// into one stream that nobody can separate afterwards.

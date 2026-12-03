@@ -946,6 +946,18 @@ impl Machine {
         Ok(())
     }
 
+    /// Gives the chip a UID of its own, its 96 bits as they read from
+    /// system memory. Software makes things of it a board must not share
+    /// with another on the same LAN — Hubris's network stack its MAC — so
+    /// it is given before the firmware first reads it.
+    pub fn set_uid(&mut self, uid: [u8; 12]) -> Result<(), String> {
+        let crate::bus::Soc::H7(_) = &self.bus.soc else {
+            return Err(format!("the {} has no UID to give", self.part.name));
+        };
+        self.bus.system[bus::H7_UID..bus::H7_UID + 12].copy_from_slice(&uid);
+        Ok(())
+    }
+
     /// What the panel on the LTDC shows now, and how many frames it has
     /// been shown: see [`ltdc`]. `None` if there is no LTDC or it is off.
     pub fn screen(&self) -> Option<(ltdc::Screen, u64)> {
