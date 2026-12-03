@@ -64,8 +64,17 @@ The module contains Doom (doomgeneric) and Chocolate Doom's network code, under 
 SHA-256: see \`$name-SHA256SUMS\`.
 EOF
 
-echo "release: publishing $tag on $slug"
-gh release create "$tag" -R "$slug" --target "$commit" --title "Doom LAN lobby $tag" --notes-file "$out/notes.md" \
-  --prerelease ${draft:+--draft} \
-  "$out/$name-site.tar.gz" "$out/$name-doom.wasm" "$out/$name-SHA256SUMS"
+# A draft first, its assets uploaded one at a time with retries — an upload
+# of tens of megabytes can time out — and published only once all are up.
+echo "release: a draft of $tag on $slug"
+gh release create "$tag" -R "$slug" --target "$commit" --title "Doom LAN lobby $tag" --notes-file "$out/notes.md" --prerelease --draft > /dev/null
+for asset in "$out/$name-site.tar.gz" "$out/$name-doom.wasm" "$out/$name-SHA256SUMS"; do
+  for attempt in 1 2 3 4; do
+    echo "release: uploading $(basename "$asset"), attempt $attempt"
+    gh release upload "$tag" -R "$slug" --clobber "$asset" && break
+    [ "$attempt" = 4 ] && { echo "release: $(basename "$asset") would not upload; the draft is left to retry or delete" >&2; exit 1; }
+    sleep $((attempt * 10))
+  done
+done
+[ -n "$draft" ] || gh release edit "$tag" -R "$slug" --draft=false > /dev/null
 gh release view "$tag" -R "$slug" --json url -q .url
