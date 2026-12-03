@@ -295,6 +295,9 @@ pub struct Board {
     /// [`crate::paths::ETHERNET_TX`]): what the board and the host beside
     /// it sent since the kernel last wrote them out. `None` without a LAN.
     lan: Option<Vec<Vec<u8>>>,
+    /// Whether the host may have command lines for the bench (see
+    /// [`crate::paths::BENCH_RX`]): until it says it has no such grant.
+    bench: bool,
 }
 
 /// How many trace records the board keeps, and serves at a time.
@@ -304,9 +307,21 @@ const TRACE_SERVED: usize = 5_000;
 /// How many of what the host heard the board keeps.
 const HEARD_KEPT: usize = 16;
 
+/// Where on the NOR the firmware looks for a command line at boot, and how
+/// the block is laid out: `ARGS_MAGIC`, then the text, NUL-terminated, in
+/// at most `ARGS_MOST` bytes. Erased, there are no arguments. Past the
+/// shareware WAD, which the board file puts at the NOR's start.
+const ARGS_OFFSET: usize = 0x00F0_0000;
+const ARGS_MAGIC: &[u8] = b"ZQARGS1\0";
+const ARGS_MOST: usize = 1024;
+
 /// The most frames taken from the LAN each time the board is serviced: a
 /// bound on one service's work, not on the LAN, which keeps the rest.
 const LAN_TAKEN: usize = 64;
+
+/// The most command lines taken from the host each time the board is
+/// serviced.
+const BENCH_TAKEN: usize = 8;
 
 /// The host beside the board: on a LAN, with a MAC of its own made of the
 /// board's UID, since every board's host would otherwise share one.
@@ -719,6 +734,28 @@ impl Board {
                 self.send_frames(frames)
             }
             "speed" | "pause" | "resume" | "advance" => self.clock_command(verb, rest.trim()).map(|_| ()),
+            // A system reset: the firmware boots again, memory as it was.
+            "reset" => self.machine.reset(),
+            // A command line for the firmware, on the NOR where it looks at
+            // boot (see ARGS_OFFSET), and a reset so that it does: how a
+            // page makes a board a game's server or one of its clients.
+            "args" => {
+                let nor = self.nor.as_ref().ok_or("the board has no NOR to put arguments on")?;
+                let text = rest.trim();
+                if text.len() >= ARGS_MOST {
+                    return Err(format!("args: at most {} bytes", ARGS_MOST - 1));
+                }
+                let mut block = vec![0xFF; ARGS_MAGIC.len() + ARGS_MOST];
+                if !text.is_empty() {
+                    block[..ARGS_MAGIC.len()].copy_from_slice(ARGS_MAGIC);
+                    block[ARGS_MAGIC.len()..][..text.len()].copy_from_slice(text.as_bytes());
+                    block[ARGS_MAGIC.len() + text.len()] = 0;
+                }
+                let nor = nor.written(ARGS_OFFSET, &block)?;
+                self.machine.attach_nor(nor.clone())?;
+                self.nor = Some(nor);
+                self.machine.reset()
+            }
             "wire" => {
                 let line = rest.trim();
                 self.machine.attach(armv6m::devices::Wiring::parse(line)?)?;
@@ -776,7 +813,7 @@ impl Board {
                 Ok(())
             }
             "" => Ok(()),
-            other => Err(format!("`{other}`: the board takes `part NAME`, `image TEXT`, `pin PIN LEVEL`, `udp PORT TEXT`, `ping`, `keys HEX`, `temperature C`, `speed X`, `pause`, `resume`, `advance D`, `wire LINE`, `unwire` and `rewire`")),
+            other => Err(format!("`{other}`: the board takes `part NAME`, `image TEXT`, `pin PIN LEVEL`, `udp PORT TEXT`, `ping`, `keys HEX`, `temperature C`, `speed X`, `pause`, `resume`, `advance D`, `reset`, `args TEXT`, `wire LINE`, `unwire` and `rewire`")),
         }
     }
 
@@ -2396,6 +2433,24 @@ impl<S: crate::abi::Store, M: crate::machine::Machine> crate::syscall::Kernel<'_
         if !input.is_empty() {
             board.converse(&input);
         }
+        // What the host tells the bench, as a process writing /dev/board;
+        // asked for until the host says there is no such grant.
+        for _ in 0..if board.bench { BENCH_TAKEN } else { 0 } {
+            let mut line = Vec::new();
+            match self.store.read(crate::paths::BENCH_RX, &mut line) {
+                crate::abi::StoreOutcome::Present if !line.is_empty() => {
+                    let line = String::from_utf8_lossy(&line).into_owned();
+                    if let Err(why) = board.command(&line) {
+                        board.console.push(format!("board: {}: {why}", line.trim()));
+                    }
+                }
+                crate::abi::StoreOutcome::Failed => {
+                    board.bench = false;
+                    break;
+                }
+                _ => break,
+            }
+        }
         // What the LAN has for the board, before it runs on; then, after,
         // what the board said to it.
         if board.lan.is_some() {
@@ -2570,6 +2625,7 @@ impl<S: crate::abi::Store, M: crate::machine::Machine> crate::syscall::Kernel<'_
             keyboard: configuration.keyboard,
             uid,
             lan: uid.map(|_| Vec::new()),
+            bench: true,
         }))
     }
 
@@ -2772,6 +2828,7 @@ mod tests {
             keyboard: None,
             uid: None,
             lan: None,
+            bench: false,
         }
     }
 

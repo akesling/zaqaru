@@ -63,6 +63,22 @@ impl Nor {
         Ok(Nor { contents: contents.into(), size })
     }
 
+    /// This flash with `bytes` at `offset`, as a programmer would leave it:
+    /// what lies between the end of the contents and `offset` reads erased.
+    /// The contents are shared until written, so this copies them once.
+    pub fn written(&self, offset: usize, bytes: &[u8]) -> Result<Nor, String> {
+        let end = offset + bytes.len();
+        if end > self.size {
+            return Err(format!("{} bytes at 0x{offset:x} do not fit on a NOR of {}", bytes.len(), self.size));
+        }
+        let mut contents = self.contents.to_vec();
+        if contents.len() < end {
+            contents.resize(end, 0xFF);
+        }
+        contents[offset..end].copy_from_slice(bytes);
+        Ok(Nor { contents: contents.into(), size: self.size })
+    }
+
     pub fn size(&self) -> usize {
         self.size
     }

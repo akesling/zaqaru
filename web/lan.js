@@ -18,6 +18,11 @@
 const decoder = new TextDecoder();
 const text = (segment) => decoder.decode(segment);
 
+/// The EtherType of the lobby's messages between pages (see lobby.js): the
+/// IEEE's local experimental one, which no board answers. A port does not
+/// hand them to its board.
+export const LOBBY_TYPE = 0x88b5;
+
 /// How many frames a port holds for a board that has not taken them: past
 /// it the oldest are dropped, as a switch's buffer drops them.
 const INBOX = 512;
@@ -53,6 +58,8 @@ export class LanPort {
   constructor(uid, hub = null, { onFrame = null } = {}) {
     this.uid = uid;
     this.onFrame = onFrame;
+    /// Told each frame the board sends, for whoever wants to watch it.
+    this.onSent = null;
     this.inbox = [];
     this.hub = null;
     this.sent = 0;
@@ -73,11 +80,14 @@ export class LanPort {
   write(path, data) {
     if (text(path[path.length - 1]) !== "tx") throw `services/ethernet takes frames at tx`;
     this.sent++;
-    this.hub?.send(this, data.slice());
+    const frame = data.slice();
+    this.onSent?.(frame);
+    this.hub?.send(this, frame);
     return path;
   }
   /// A frame from the hub, for the board to take.
   deliver(frame) {
+    if (frame[12] === LOBBY_TYPE >> 8 && frame[13] === (LOBBY_TYPE & 0xff)) return;
     this.received++;
     this.inbox.push(frame);
     this.onFrame?.();

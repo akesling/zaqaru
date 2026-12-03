@@ -149,7 +149,7 @@ function describe(container) {
   return { meta, interface: manifest?.paths ?? {} };
 }
 
-async function load({ module: moduleBytes, tape: tapeBytes, snapshot: snapshotBytes, checkpointEvery: every, budget: asked, publish, demo, lan: lanAsked }) {
+async function load({ module: moduleBytes, tape: tapeBytes, snapshot: snapshotBytes, checkpointEvery: every, budget: asked, publish, demo, lan: lanAsked, lobby: lobbyAsked }) {
   const started = performance.now();
   application = null;
   module = await WebAssembly.compile(moduleBytes);
@@ -219,7 +219,10 @@ async function load({ module: moduleBytes, tape: tapeBytes, snapshot: snapshotBy
   // hub, joined to other pages' over iroh. Made before the container boots,
   // since the board takes its UID from it, which is made of this page's
   // node id, so that every page's board has a MAC of its own.
-  const lanPort = lanAsked ? await joinLan(lanAsked) : null;
+  // A lobby is on a LAN: the hosting page's, or the one its ticket names.
+  const lan = lanAsked || lobbyAsked?.join ? await joinLan(lobbyAsked?.join ?? lanAsked) : null;
+  const lanPort = lan?.port ?? null;
+  const bench = lobbyAsked ? new (await import("./lobby.js")).BenchPort({ onLine: () => wake() }) : null;
   if (snapshotBytes) {
     const inflating = performance.now();
     const file = decode(await inflate(new Uint8Array(snapshotBytes)));
@@ -227,6 +230,7 @@ async function load({ module: moduleBytes, tape: tapeBytes, snapshot: snapshotBy
     const mounts = MountTable.load(file.mounts, { edge });
     if (usb) mounts.mount(["services", "usb"], usb);
     if (lanPort) mounts.mount(["services", "ethernet"], lanPort);
+    if (bench) mounts.mount(["services", "bench"], bench);
     mounts.record();
     observed = mounts.observe();
     live = await Container.continueFrom(module, file, mounts);
@@ -235,13 +239,14 @@ async function load({ module: moduleBytes, tape: tapeBytes, snapshot: snapshotBy
     // The container has run, so its clock and its logs are consulted from
     // here: whatever the file kept of the console is the boot's output.
   } else {
-    const mounts = standardMounts({ seed: null, config: { trace: 1 }, edge, lan: lanPort });
+    const mounts = standardMounts({ seed: null, config: { trace: 1 }, edge, lan: lanPort, bench });
     if (usb) mounts.mount(["services", "usb"], usb);
     mounts.record();
     observed = mounts.observe();
     live = await Container.instantiate(module, mounts);
     live.step(0);
   }
+  if (lobbyAsked) startLobby(lobbyAsked, lan, bench);
   if (demo) {
     application = new VirtualRuntime();
     // The notebook's requests reach the guest through MessagePorts rather
@@ -529,7 +534,32 @@ async function joinLan(asked) {
     told("dialling");
     link(await node.dial(asked));
   }
-  return port;
+  return { port, hub, node };
+}
+
+/// This page's agent in the lobby (see lobby.js), beside the live board: it
+/// hears the board's game through the container's server, and tells the
+/// page how the lobby stands.
+async function startLobby({ join, name, size }, { hub, port, node }, bench) {
+  const { LobbyAgent } = await import("./lobby.js");
+  const agent = new LobbyAgent({
+    id: node.id(),
+    name: name || `player-${node.id().slice(0, 4)}`,
+    hub,
+    port,
+    bench,
+    host: join === "host",
+    size: size || 4,
+    serial: () => {
+      try {
+        return live.value("board").serial ?? "";
+      } catch {
+        return "";
+      }
+    },
+    onState: (state) => postMessage({ type: "lobby", ...state }),
+  });
+  setInterval(() => agent.tick(), 500);
 }
 
 function wake() {

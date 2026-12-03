@@ -414,6 +414,10 @@ worker.onmessage = (event) => {
     showLan(message);
     return;
   }
+  if (message.type === "lobby") {
+    showLobby(message);
+    return;
+  }
   if (message.type === "usb") {
     granted = message.devices;
     const panel = panels.get("usb");
@@ -2367,7 +2371,7 @@ async function loadFiles(moduleFile, tapeFile, snapshotFile, every) {
   const snapshot = snapshotFile ? await snapshotFile.arrayBuffer() : null;
   const publish = $("publish").value.split(",").map((s) => Number(s.trim())).filter(Boolean);
   const budget = Number($("budget").value) / 100;
-  worker.postMessage({ type: "load", module, tape, snapshot, checkpointEvery: every, budget, publish, lan: params.get("lan"), demo: webDemo ? { ...webDemo, origin: location.origin, prefix: `/web/virtual/${demoName}/` } : null }, [module, tape, snapshot].filter(Boolean));
+  worker.postMessage({ type: "load", module, tape, snapshot, checkpointEvery: every, budget, publish, lan: params.get("lan"), lobby: params.get("lobby") ? { join: params.get("lobby"), name: params.get("name"), size: Number(params.get("quad")) || 4 } : null, demo: webDemo ? { ...webDemo, origin: location.origin, prefix: `/web/virtual/${demoName}/` } : null }, [module, tape, snapshot].filter(Boolean));
 }
 $("load").onclick = () => {
   const module = $("module").files[0];
@@ -2458,12 +2462,37 @@ function showLan({ state, ticket, peers = [] }) {
     bar.style.cssText = "padding:6px 12px;font:13px/1.4 ui-monospace,Menlo,monospace;border-bottom:1px solid #8884;display:flex;gap:12px;flex-wrap:wrap;align-items:center";
     document.body.prepend(bar);
   }
+  // A lobby's invite joins the lobby; a plain LAN's, the LAN. The name is
+  // this player's, not the next one's.
   const invite = ticket ? new URL(location.href) : null;
-  invite?.searchParams.set("lan", ticket);
+  invite?.searchParams.set(invite.searchParams.has("lobby") ? "lobby" : "lan", ticket);
+  invite?.searchParams.delete("name");
   bar.innerHTML = `<b>LAN</b> <span>${state}</span>` + (peers.length ? `<span>${peers.length} page${peers.length === 1 ? "" : "s"} joined</span>` : "") + (invite && state === "hosting" ? `<a href="${invite}" target="_blank" rel="noopener">invite link</a> <button type="button" id="lan-copy">copy</button>` : "");
   $("lan-copy")?.addEventListener("click", () => navigator.clipboard?.writeText(String(invite)));
 }
 
+/// The lobby, as this page's agent last heard it: who this page is and what
+/// its board is doing, who waits, and each match with who is still alive.
+function showLobby({ name, state, match, lobby }) {
+  let panel = $("lobby-panel");
+  if (!panel) {
+    panel = document.createElement("div");
+    panel.id = "lobby-panel";
+    panel.style.cssText = "padding:6px 12px;font:13px/1.5 ui-monospace,Menlo,monospace;border-bottom:1px solid #8884";
+    ($("lan-bar") ?? document.body.firstChild).after(panel);
+  }
+  const esc = (t) => String(t).replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
+  const doing = { waiting: "waiting for a match", assigned: "joining a match", serving: "serving a match", playing: "playing", dead: "dead: watching the rest", out: "out" }[state] ?? state;
+  const queue = lobby?.queue?.map((q) => esc(q.name)).join(", ") || "nobody";
+  const matches = (lobby?.matches ?? [])
+    .map((m) => `<div>${esc(m.id)}${m.launched ? "" : " (starting)"}: ${m.players.map((p) => `${p.alive ? "" : "<s>"}${esc(p.name)}${p.server ? "*" : ""}${p.alive ? "" : "</s>"}`).join(" · ")}</div>`)
+    .join("");
+  panel.innerHTML = `<b>LOBBY</b> ${esc(name)} — ${doing}${match ? ` in ${esc(match.id)} as ${match.role}` : ""}<div>queue (matches of ${lobby?.size ?? "?"}): ${queue}</div>${matches}`;
+}
+
+// `&lobby=host` makes this page the lobby's matchmaker and its LAN's host;
+// `&lobby=TICKET` joins one; `&name=` names the player and `&quad=N` sets
+// the players a match (4).
 // `&lan=host` puts a live board's Ethernet on a LAN this page hosts over
 // iroh, and `&lan=TICKET` joins the one a page hosting it shows the ticket of.
 // `?module=…&tape=…` replays from URLs on the same origin; `?module=…&live=8080`

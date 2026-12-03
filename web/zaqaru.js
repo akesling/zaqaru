@@ -606,7 +606,7 @@ export class MountTable {
       // USB devices are the world's, like the edge: a file does not hold them.
       else if (state.kind === "usb") continue;
       // So is a LAN: whoever loads a container joins it to one again.
-      else if (state.kind === "lan") continue;
+      else if (state.kind === "lan" || state.kind === "bench") continue;
       else throw `a saved store of kind ${state.kind}`;
       table.mount(path, store);
     }
@@ -617,7 +617,7 @@ export class MountTable {
 
 /// The mounts a plain run needs: a console, a log, entropy, a clock, the
 /// shutdown switch, the self store and the server. `seed` fixes the entropy.
-export function standardMounts({ seed = 0x5a, echo = null, config = {}, edge = null, lan = null } = {}) {
+export function standardMounts({ seed = 0x5a, echo = null, config = {}, edge = null, lan = null, bench = null } = {}) {
   const mounts = new MountTable();
   mounts.mount(["iso", "console"], new Sink(new Map(), echo));
   mounts.mount(["iso", "log"], new Sink());
@@ -630,6 +630,9 @@ export function standardMounts({ seed = 0x5a, echo = null, config = {}, edge = n
   if (edge) mounts.mount(["iso", "net"], edge);
   // A LAN for the board's Ethernet: a `LanPort` (see lan.js).
   if (lan) mounts.mount(["services", "ethernet"], lan);
+  // Command lines for the board's bench from the host: a `BenchPort` (see
+  // lobby.js).
+  if (bench) mounts.mount(["services", "bench"], bench);
   mounts.mount(["iso", "random"], random);
   mounts.mount(["iso", "time"], new Clock());
   mounts.mount(["iso", "shutdown"], new Shutdown());

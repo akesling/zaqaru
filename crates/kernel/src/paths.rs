@@ -70,6 +70,12 @@ pub const ETHERNET_UID: &[&[u8]] = &[b"services", b"ethernet", b"uid"];
 pub const ETHERNET_TX: &[&[u8]] = &[b"services", b"ethernet", b"tx"];
 pub const ETHERNET_RX: &[&[u8]] = &[b"services", b"ethernet", b"rx"];
 
+/// Where a host tells the board's bench what to do, as a process does by
+/// writing `/dev/board`: `rx` answers one command line, or absent. The
+/// lines are store answers, so a recorded run keeps them, which a page
+/// putting a board into a game (`args …`) needs.
+pub const BENCH_RX: &[&[u8]] = &[b"services", b"bench", b"rx"];
+
 /// Kernel diagnostics. Distinct from guest stderr on purpose: a container's
 /// own output and the kernel's complaints about it must never be interleaved
 /// into one stream that nobody can separate afterwards.
