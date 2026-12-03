@@ -729,6 +729,14 @@ impl Soc {
         }
     }
 
+    /// How many more bytes USART `port` can take without an overrun.
+    pub fn room(&self, port: usize) -> usize {
+        match self {
+            Soc::G0(soc) => soc.room(port),
+            Soc::H7(soc) => soc.room(port),
+        }
+    }
+
     /// Something outside drives a pin to a level, or lets go of it.
     pub fn drive(&mut self, port: usize, pin: u8, level: Option<bool>, now: u64) {
         match self {

@@ -607,6 +607,11 @@ impl Stm32h7 {
         self.usarts.get_mut(port).is_some_and(|usart| usart.receive(byte, now))
     }
 
+    /// See [`crate::usart::Usart::room`]; none on a USART there is not.
+    pub fn room(&self, port: usize) -> usize {
+        self.usarts.get(port).map_or(0, Usart::room)
+    }
+
     /// Something outside drives a pin, or lets go of it, at `now`.
     pub fn drive(&mut self, port: usize, pin: u8, level: Option<bool>, now: u64) {
         if let Some(gpio) = self.gpio.get_mut(port) {
