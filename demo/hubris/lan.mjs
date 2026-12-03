@@ -4,7 +4,12 @@
 // would through a switch. Then the first bench's host pings all nodes, and
 // each board on the LAN answers it.
 //
-//   node demo/hubris/lan.mjs <hubris.wasm> [boards]       boards: 2 by default
+//   node demo/hubris/lan.mjs <hubris.wasm> [boards] [--iroh]       boards: 2 by default
+//
+// With --iroh, each bench has a hub of its own, as each page does, and the
+// hubs are joined over iroh (see web/lan-iroh.js): bench 0's node accepts a
+// link from each of the others, which dial its ticket through n0's relays.
+// The boards cannot tell the difference.
 //
 // Exits 0 when the host heard an echo reply from every board, each from
 // an address of its own — which is each board having made its own MAC of
@@ -14,7 +19,8 @@ import { readFileSync } from "node:fs";
 import { Container, Edge, KIND, standardMounts, text } from "../../web/zaqaru.js";
 import { Hub, LanPort, uidFor } from "../../web/lan.js";
 
-const [modulePath, asked] = process.argv.slice(2);
+const iroh = process.argv.includes("--iroh");
+const [modulePath, asked] = process.argv.slice(2).filter((a) => a !== "--iroh");
 if (!modulePath) {
   console.error("usage: node demo/hubris/lan.mjs <hubris.wasm> [boards]");
   process.exit(2);
@@ -24,11 +30,22 @@ const PORT = 80;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const module = await WebAssembly.compile(readFileSync(modulePath));
-const hub = new Hub();
+const hubs = Array.from({ length: iroh ? count : 1 }, () => new Hub());
+if (iroh) {
+  const { createNode, IrohLink } = await import("../../web/lan-iroh.js");
+  const nodes = await Promise.all(hubs.map(() => createNode()));
+  const ticket = nodes[0].ticket();
+  for (let seat = 1; seat < count; seat++) {
+    const [dialled, accepted] = await Promise.all([nodes[seat].dial(ticket), nodes[0].accept()]);
+    hubs[seat].attach(new IrohLink(dialled));
+    hubs[0].attach(new IrohLink(accepted));
+  }
+  console.error(`lan: ${count} hubs joined over iroh, through ${ticket.split("@")[1] ?? "discovery"}`);
+}
 const benches = [];
 for (let seat = 0; seat < count; seat++) {
   const edge = new Edge([PORT]);
-  const port = new LanPort(uidFor(seat), hub);
+  const port = new LanPort(uidFor(seat), hubs[iroh ? seat : 0]);
   const mounts = standardMounts({ seed: null, edge, lan: port });
   const container = await Container.instantiate(module, mounts);
   container.step(0);
@@ -78,5 +95,5 @@ for (let round = 1; round <= 4 && answered.size < count; round++) {
 for (const bench of benches) {
   console.error(`lan: bench ${bench.seat}: ${bench.port.sent} frames sent, ${bench.port.received} received, ${bench.port.dropped} dropped`);
 }
-console.error(`lan: the hub carried ${hub.frames} frames; ${answered.size} of ${count} boards answered: ${[...answered].join(", ")}`);
+console.error(`lan: the hubs carried ${hubs.reduce((n, h) => n + h.frames, 0)} frames; ${answered.size} of ${count} boards answered: ${[...answered].join(", ")}`);
 process.exit(answered.size === count ? 0 : 1);

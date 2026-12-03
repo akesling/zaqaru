@@ -1,0 +1,31 @@
+[package]
+name = "lan-iroh"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# A workspace of its own: this crate builds only for wasm32 and pulls in
+# iroh, neither of which the repo's root workspace should carry.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+async-channel = "2"
+console_error_panic_hook = "0.1"
+getrandom = { version = "0.3", features = ["wasm_js"] }
+iroh = { version = "1", default-features = false, features = ["tls-ring"] }
+js-sys = "0.3"
+n0-future = "0.3"
+# The CLI that build.sh runs must be exactly this version.
+wasm-bindgen = "=0.2.126"
+wasm-bindgen-futures = "0.4"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "z"
+panic = "abort"
+strip = "symbols"

@@ -1,0 +1,7 @@
+# getrandom needs to be told to take its randomness from the JS host's
+# `crypto.getRandomValues`.
+[build]
+target = "wasm32-unknown-unknown"
+
+[target.wasm32-unknown-unknown]
+rustflags = ['--cfg', 'getrandom_backend="wasm_js"']
