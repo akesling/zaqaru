@@ -88,10 +88,10 @@ while (performance.now() - began < seconds * 1000) {
   if (performance.now() - ticked >= 500) {
     ticked = performance.now();
     for (const page of pages) page.agent.tick();
-    const now = JSON.stringify(pages[0].agent.lobby?.matches ?? []);
+    const now = JSON.stringify([pages[0].agent.lobby?.queue ?? [], pages[0].agent.lobby?.matches ?? []]);
     if (now !== lobby) {
       lobby = now;
-      console.log(`[${((performance.now() - began) / 1000).toFixed(0).padStart(3)} s] lobby: queue ${(pages[0].agent.lobby?.queue ?? []).map((q) => q.name).join(",") || "-"}; ${JSON.parse(now).map((m) => `${m.id}${m.launched ? "" : "?"} ${m.players.map((p) => `${p.name}${p.server ? "*" : ""}${p.alive ? "" : "†"}`).join(" ")}`).join(" | ") || "no matches"}`);
+      console.log(`[${((performance.now() - began) / 1000).toFixed(0).padStart(3)} s] lobby: queue ${(pages[0].agent.lobby?.queue ?? []).map((q) => q.name).join(",") || "-"}; ${JSON.parse(now)[1].map((m) => `${m.id}${m.launched ? "" : "?"} ${m.players.map((p) => `${p.name}${p.server ? "*" : ""}${p.alive ? "" : "†"}`).join(" ")}`).join(" | ") || "no matches"}`);
     }
   }
 }

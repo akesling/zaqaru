@@ -46,10 +46,26 @@ test("a queue quads off, a death goes back to it, and a match ends with one left
   assert.equal(bob.said.at(-1), "args", "bob's board back to a game of its own");
   assert.equal(ann.said.at(-1), "args", "the match is over: ann's too");
   tick();
-  // And the queue quads off again, with those who waited longest.
-  const assigned = all.filter((p) => p.said.at(-1)?.startsWith(`args -server`));
-  assert.equal(assigned.length, 1, "a new match has a server");
+  // And the queue quads off again, cy first: she has waited longest.
+  assert.equal(cy.said.at(-1), `args ${serverArgs(2)}`, "cy serves the next match");
   assert.equal(ann.agent.lobby.matches.length, 1);
+});
+
+test("markers are read once, however long the serial line has grown", () => {
+  const { all, tick } = pages(["ann", "bob"], 2);
+  const [ann] = all;
+  tick();
+  tick();
+  assert.equal(ann.agent.state, "assigned");
+  ann.serial = "x".repeat(4000) + "doom: waiting\n";
+  tick();
+  const served = ann.agent.lobby.matches.length;
+  // The board serves only its latest 4 KiB: the start falls away.
+  ann.serial = ann.serial.slice(-4000) + "more\n".repeat(30);
+  ann.serial = ann.serial.slice(-4096);
+  tick();
+  assert.equal(served, 1);
+  assert.equal(ann.agent.state, "serving", "waiting was read once, and nothing since was taken for it");
 });
 
 test("a page not heard from is forgotten, and its match ends", () => {

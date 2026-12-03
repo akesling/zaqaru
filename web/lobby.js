@@ -15,10 +15,10 @@
 // are store answers, so a page's recording keeps them like the frames.
 //
 // What an agent hears of its board is the game's serial line, through the
-// container's server (`board`): the firmware prints `doom: waiting`,
-// `doom: launched`, `doom: dead`, `doom: left` and `doom: disconnected`.
-// It learns its board's link-local address from the board's own frames,
-// pinging it through the bench if the board has said nothing yet.
+// container's server (`board`): the firmware prints `doom: address …` at
+// boot, and then `doom: waiting`, `doom: launched`, `doom: dead`,
+// `doom: left` and `doom: disconnected`. The address may also come from the
+// board's own frames on the LAN.
 
 import { LOBBY_TYPE } from "./lan.js";
 
@@ -103,9 +103,8 @@ export class LobbyAgent {
     this.address = null; // the board's link-local address, once heard
     this.state = "waiting"; // waiting | assigned | serving | playing | dead | out
     this.match = null; // { id, role, server }
-    this.seen = 0; // how much of the serial line has been read
+    this.seen = ""; // the end of the serial text last read, to find where new text begins
     this.saidAt = -Infinity;
-    this.pingedAt = -Infinity;
     this.matchmaker = host ? new Matchmaker(this) : null;
     this.lobby = null; // the matchmaker's last word on how things stand
     const sent = port.onSent;
@@ -152,7 +151,7 @@ export class LobbyAgent {
       this.match = { id: message.match, role: message.role, server: message.server ?? null };
       this.state = "assigned";
       this.bench.tell(`args ${message.args}`);
-      this.seen = this.serial().length;
+      this.seen = this.tail(this.serial());
     } else if (message.t === "end" && this.match?.id === message.match) {
       this.leave();
     } else if (message.t === "lobby") {
@@ -166,7 +165,7 @@ export class LobbyAgent {
     this.match = null;
     this.state = "waiting";
     this.bench.tell("args");
-    this.seen = this.serial().length;
+    this.seen = this.tail(this.serial());
     this.say();
   }
 
@@ -175,18 +174,22 @@ export class LobbyAgent {
   /// Called every so often by whoever runs the container.
   tick() {
     const now = this.now();
-    if (!this.address && now - this.pingedAt > 3000) {
-      // A board that has said nothing on the LAN yet: its host pings it,
-      // and its answer carries its address.
-      this.pingedAt = now;
-      this.bench.tell("ping");
-    }
+    // The board serves only the latest of its serial line, so what is new
+    // is what follows the end of what was read last.
     const text = this.serial();
-    const fresh = text.length >= this.seen ? text.slice(this.seen) : text;
-    this.seen = text.length;
-    for (const [, marker] of fresh.matchAll(/doom: (waiting|launched|dead|left|disconnected)/g)) this.marker(marker);
+    const at = this.seen ? text.lastIndexOf(this.seen) : -1;
+    const fresh = at >= 0 ? text.slice(at + this.seen.length) : this.seen ? text : text;
+    this.seen = this.tail(text);
+    // The board says its address once it has booted; before that, its own
+    // frames may have.
+    for (const [, address] of fresh.matchAll(/doom: address (fe80:[0-9a-f:]+)/g)) this.address = address;
+    for (const [, marker] of fresh.matchAll(/doom: (waiting|launched|dead|left|disconnected)\b/g)) this.marker(marker);
     if (now - this.saidAt >= EVERY_MS) this.say();
     this.matchmaker?.tick(now);
+  }
+
+  tail(text) {
+    return text.slice(-200);
   }
 
   marker(marker) {
@@ -260,13 +263,14 @@ export class Matchmaker {
     }
   }
 
-  /// A page back in the queue, ahead of those just arrived.
+  /// A page back in the queue, behind everyone already waiting: whoever has
+  /// waited longest plays next.
   release(id) {
     const page = this.pages.get(id);
     // A page that has gone is not queued again.
     if (!page) return;
     page.match = null;
-    if (!this.queue.includes(id)) this.queue.unshift(id);
+    if (!this.queue.includes(id)) this.queue.push(id);
   }
 
   /// A match with one player or none left alive is over.
