@@ -810,13 +810,61 @@ function rowHtml(event) {
   return `${at}  ${who} ${describeExchange(e)}${event.count > 1 ? `  ×${event.count}` : ""}`;
 }
 
+/// Whether the list keeps the current row in view. It does until the reader
+/// scrolls it out of sight, so a live run adding rows does not pull them
+/// back; it does again once they scroll back to it or seek.
+let followNow = true;
+function nowInView(list) {
+  const marked = list.querySelector(".event.now");
+  if (!marked) return false;
+  const row = marked.getBoundingClientRect();
+  const box = list.getBoundingClientRect();
+  return row.bottom > box.top && row.top < box.bottom;
+}
+/// The row the list is drawn around while not following: the one at the
+/// top where the reader is, so the rows they scrolled to stay drawn.
+let viewCenter = null;
+const topRowOf = (list) => {
+  const top = list.getBoundingClientRect().top;
+  return [...list.querySelectorAll(".event")].find((r) => r.getBoundingClientRect().bottom > top);
+};
+$("events").addEventListener(
+  "scroll",
+  () => {
+    const list = $("events");
+    followNow = nowInView(list);
+    if (followNow) return void (viewCenter = null);
+    const row = topRowOf(list);
+    if (!row) return;
+    const index = Number(row.dataset.index);
+    // Near the drawn rows' ends, draw more around where the reader is.
+    if (viewCenter === null || Math.abs(index - viewCenter) > WINDOW / 3) {
+      viewCenter = index;
+      requestAnimationFrame(() => renderEvents());
+    }
+  },
+  { passive: true },
+);
+// Moving the instant yourself, by the timeline's controls or a row, follows it
+// again; so does changing the filter, which renumbers the rows.
+for (const [id, type] of [["timeline", "click"], ["timeline", "input"], ["events", "click"], ["filter", "change"], ["custom-filter", "change"], ["custom-filter", "input"]]) {
+  $(id).addEventListener(type, () => ((followNow = true), (viewCenter = null)), true);
+}
+
 function renderEvents(force = false) {
   const list = $("events");
   const filter = filterKey();
   const now = position();
-  const from = Math.max(0, now - WINDOW);
-  const to = Math.min(events.length, now + WINDOW);
+  const center = followNow || viewCenter === null ? now : Math.min(viewCenter, events.length - 1);
+  const from = Math.max(0, center - WINDOW);
+  const to = Math.min(events.length, center + WINDOW);
   if (force || from !== rendered.from || to !== rendered.to || filter !== rendered.filter) {
+    // Not following: the row at the top stays where the reader left it.
+    let anchor = null;
+    if (!followNow) {
+      const row = topRowOf(list);
+      if (row) anchor = { index: row.dataset.index, offset: row.getBoundingClientRect().top - list.getBoundingClientRect().top };
+    }
     rendered = { from, to, filter };
     list.innerHTML = "";
     if (from > 0) {
@@ -843,6 +891,8 @@ function renderEvents(force = false) {
       elided.textContent = `… ${(events.length - to).toLocaleString()} later`;
       list.appendChild(elided);
     }
+    const kept = anchor && list.querySelector(`.event[data-index="${anchor.index}"]`);
+    if (kept) list.scrollTop += kept.getBoundingClientRect().top - list.getBoundingClientRect().top - anchor.offset;
   }
   for (const row of list.querySelectorAll(".event")) {
     const index = Number(row.dataset.index);
@@ -850,7 +900,7 @@ function renderEvents(force = false) {
     row.classList.toggle("now", index === now);
   }
   const marked = list.querySelector(".event.now");
-  if (marked) marked.scrollIntoView({ block: "nearest" });
+  if (marked && followNow) marked.scrollIntoView({ block: "nearest" });
 }
 
 // A click on a row seeks to it and opens what it is about; a click on a
