@@ -6,8 +6,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+import urllib.request
 
 DEMOS = ("django", "jupyter", "hubris", "doom")
 
@@ -15,6 +17,12 @@ DEMOS = ("django", "jupyter", "hubris", "doom")
 # which is Hubris's master and the Doom app on it.
 HUBRIS_REMOTE = os.environ.get("ZAQARU_HUBRIS_REMOTE", "https://github.com/akesling/hubris.git")
 HUBRIS_COMMIT = "948b315b374466758e20fa304d994b9788c2ba84"
+
+# The shareware Doom WAD, version 1.9: id Software's to give away, and not
+# ours to commit. A release of this repository's holds it for the build,
+# which takes what it fetches only if it is this.
+WAD_URL = os.environ.get("ZAQARU_DOOM_WAD_URL", "https://github.com/akesling/zaqaru/releases/download/doom1-wad-1.9/doom1.wad")
+WAD_SHA256 = "1d7d43be501e67d927e415e0b8f3e29c3bf33075e859721816f652a526cac771"
 
 # What making and checking a snapshot runs: preboot.mjs and the checks, and
 # the modules they import. The rest of web/ is the page, which can change
@@ -35,10 +43,35 @@ def digest(path):
 
 
 def wad(repo):
-    """The shareware Doom WAD: DOOM_WAD, or demo/doom/doom1.wad. Not in the
-    repository, so a build without one leaves Doom out."""
+    """The Doom WAD: DOOM_WAD, or demo/doom/doom1.wad, which is not in the
+    repository: `fetch_wad` puts the shareware one there."""
     path = Path(os.environ.get("DOOM_WAD", repo / "demo/doom/doom1.wad"))
     return path if path.is_file() else None
+
+
+def fetch_wad(repo):
+    """The WAD to build Doom with: the one `wad` finds, or the shareware WAD
+    fetched from WAD_URL to demo/doom/doom1.wad, if it is the file
+    WAD_SHA256 names. None, having said why, if there is none to be had."""
+    if wad(repo) or "DOOM_WAD" in os.environ:
+        if not wad(repo):
+            print(f"Doom: DOOM_WAD names no file: {os.environ['DOOM_WAD']}", flush=True)
+        return wad(repo)
+    target = repo / "demo/doom/doom1.wad"
+    # Named as a WAD, so Git and the watcher ignore it as they do the WAD.
+    partial = target.with_name("doom1.part.wad")
+    print(f"demo-progress: Doom: fetching the shareware WAD from {WAD_URL}", flush=True)
+    try:
+        with urllib.request.urlopen(WAD_URL, timeout=60) as response, partial.open("wb") as file:
+            shutil.copyfileobj(response, file)
+        if digest(partial) != WAD_SHA256:
+            raise OSError("what it served is not the shareware WAD (its sha256 differs)")
+        partial.replace(target)
+        return target
+    except OSError as error:
+        partial.unlink(missing_ok=True)
+        print(f"Doom: no WAD: {error}. Put doom1.wad at demo/doom/doom1.wad, or name one with DOOM_WAD.", flush=True)
+        return None
 
 
 def output(repo, demo):
@@ -145,8 +178,8 @@ def main():
         if args.out:
             parser.error("an output directory requires a single --demo")
         for demo in DEMOS:
-            if demo == "doom" and not wad(repo):
-                print("No Doom WAD (demo/doom/doom1.wad, or DOOM_WAD): leaving Doom out.", flush=True)
+            if demo == "doom" and not fetch_wad(repo):
+                print("Leaving Doom out: it has no WAD.", flush=True)
                 continue
             status = build(repo, output(repo, demo), demo, args.rebuild)
             # The board demos need Hubris's toolchain as well: without it,
@@ -156,7 +189,7 @@ def main():
             elif status:
                 return status
         return 0
-    if args.demo == "doom" and not wad(repo):
+    if args.demo == "doom" and not fetch_wad(repo):
         parser.error("Doom needs the shareware WAD at demo/doom/doom1.wad, or named by DOOM_WAD")
     if args.demo == "doom" and not (output(repo, "hubris") / "hubris-build/bench/humility").exists():
         # Doom's bench takes the Hubris bench's Humility.
