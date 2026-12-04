@@ -549,6 +549,16 @@ function reveal(level) {
   button.hidden = !next;
   button.textContent = next ? `${next} →` : "";
   if (level === "board" || level === "bench") memoryView?.element?.scrollIntoView?.({ block: "nearest" });
+  // The address says how much is shown, so a link opens the page as it is now.
+  try {
+    const url = new URL(location.href);
+    if (url.searchParams.get("reveal") !== level) {
+      url.searchParams.set("reveal", level);
+      history.replaceState(history.state, "", url);
+    }
+  } catch {
+    // An address that cannot be changed (a sandboxed frame): the page as it is.
+  }
 }
 $("reveal").querySelector(".next").onclick = () => reveal(REVEALS[REVEALS.indexOf(revealed) + 1] ?? "zaqaru");
 $("reveal").querySelector(".back").onclick = () => reveal("game");
@@ -565,18 +575,6 @@ if (playerPage) {
 }
 // Embedded in the demos' page, the lobby takes the whole tab.
 toLan.onclick = () => ((embedded ? window.top : window).location.href = new URL(playerPage ? "./?demo=doom" : "play.html", location.href).href);
-
-// A bench (a terminal on a port, or a board with a screen) or a player's page
-// is laid out as one from the first frame, not once its module has loaded:
-// until then, the game's place says it is loading, rather than the debugger's
-// whole page showing while a 50 MB module arrives.
-{
-  const asked = new URLSearchParams(location.search);
-  if (asked.has("terminal") || demo?.terminal) {
-    document.body.classList.add("opening", "bench", "booting");
-    reveal(asked.get("reveal") ?? (demo?.screen || playerPage ? "game" : "bench"));
-  }
-}
 
 // ---- the timeline ------------------------------------------------------------
 //
@@ -2812,4 +2810,17 @@ if (params.get("module")) {
       document.body.classList.remove("booting");
       $("status").textContent = String(why);
     });
+}
+
+// A bench (a terminal on a port, or a board with a screen) or a player's page
+// is laid out as one from the first frame, not once its module has loaded:
+// until then, the game's place says it is loading, rather than the debugger's
+// whole page showing while a 50 MB module arrives. Last in the script, so
+// everything reveal() reaches is declared.
+{
+  const asked = new URLSearchParams(location.search);
+  if (asked.has("terminal") || demo?.terminal) {
+    document.body.classList.add("opening", "bench", "booting");
+    reveal(asked.get("reveal") ?? (demo?.screen || playerPage ? "game" : "bench"));
+  }
 }
