@@ -117,6 +117,14 @@
   /* A match, laid over the screen: its state, the frags, the winner. */
   .match-overlay { position: absolute; inset: 0; pointer-events: none; font: 600 15px/1.4 ui-monospace, Menlo, monospace; color: #fff; text-shadow: 0 1px 3px #000, 0 0 6px #000; }
   .match-overlay .hud { position: absolute; top: 8px; left: 12px; }
+  /* The next round: its seats, and the wait running out. */
+  #lobby-panel .seat { display: inline-block; min-width: 4.5em; margin: 0 2px; padding: 0 8px; border: 1px dashed #8888; border-radius: 6px; text-align: center; opacity: .6; }
+  #lobby-panel .seat.taken { border-style: solid; border-color: #6c6; background: #6c62; opacity: 1; }
+  #lobby-panel .seat.me { border-color: #e66; background: #e662; font-weight: 600; }
+  #lobby-panel .round-when { margin-left: 6px; }
+  #lobby-panel .round-bar { display: inline-block; vertical-align: middle; width: 120px; height: 6px; margin-left: 6px; border-radius: 3px; background: #8884; overflow: hidden; }
+  #lobby-panel .round-bar i { display: block; height: 100%; background: #e66; transform-origin: left; animation: round-wait linear both; }
+  @keyframes round-wait { from { transform: scaleX(1); } to { transform: scaleX(0); } }
   .match-overlay .feed { position: absolute; top: 8px; right: 12px; text-align: right; font-size: 13px; }
   .match-overlay .banner { position: absolute; left: 50%; top: 42%; transform: translate(-50%, -50%); background: #000c; padding: 14px 22px; border-radius: 10px; text-align: center; font-size: 18px; max-width: 80%; }
   .match-overlay .banner small { display: block; font-size: 13px; font-weight: 400; opacity: .85; margin-top: 4px; }

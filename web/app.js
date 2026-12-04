@@ -2489,7 +2489,9 @@ function keyId(id) {
 /// start a party and invite people to it, and start its match.
 function showLobby(view) {
   lobbyState = view;
-  const { id, name, state, match, ready, party, size, everyone = [], matches = [], beacon } = view;
+  const { id, name, state, match, ready, party, size, round, everyone = [], matches = [], beacon } = view;
+  // When the round starts, by this page's clock, for the countdown.
+  roundAt = round?.startsIn == null ? null : Date.now() + round.startsIn;
   let panel = $("lobby-panel");
   if (!panel) {
     panel = document.createElement("div");
@@ -2524,17 +2526,50 @@ function showLobby(view) {
   } else {
     lines.push(`<label><input type="checkbox" data-act="ready" ${ready ? "checked" : ""}> ready for the next round (up to ${size} a match)</label> · or <button type="button" data-act="party">start a party</button>`);
   }
+  if (round && !match) lines.push(roundLine(round, { ready, party }));
   for (const m of matches) lines.push(`match ${esc(m.id)}: ${m.players.map((p) => `${p.state === "dead" ? "<s>" : ""}${esc(p.name)}${p.state === "dead" ? "</s>" : ""}`).join(" · ")}`);
   lines.push(`<details open><summary>everyone here (${everyone.length})</summary>${everyone.map((p) => `<div>${esc(p.name)}${p.me ? " (you)" : ""} ${keyId(p.id)} <span style="opacity:.7">${status(p)}</span></div>`).join("")}</details>`);
   panel.innerHTML = lines.map((l) => `<div>${l}</div>`).join("");
   showMatch(lobbyState);
+  countDown();
 }
+
+/// The next round, drawn: a seat for each player a match takes, filled by
+/// those ready in the order they will be put in; how long until it starts,
+/// as a bar that runs out; and who waits for the round after.
+let roundAt = null;
+function roundLine(round, { ready, party }) {
+  const esc = (t) => String(t).replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
+  const seats = Array.from({ length: round.size }, (_, i) => round.seats[i]);
+  const drawn = seats.map((p) => (p ? `<span class="seat taken${p.me ? " me" : ""}">${esc(p.name)}${p.me ? " (you)" : ""}</span>` : `<span class="seat">open</span>`)).join("");
+  const n = round.seats.length;
+  let when;
+  if (round.starting) when = "starting now…";
+  else if (n === 0) when = "nobody is ready yet";
+  else if (n === 1) when = "waiting for one more player";
+  else if (roundAt === null) when = "starts soon";
+  else {
+    // The bar is as far along as the wait is, however often this is redrawn.
+    const gone = Math.max(0, round.wait - round.startsIn);
+    when = `starts in <b class="round-count">…</b>, or as soon as ${round.size} are ready <span class="round-bar"><i style="animation-duration:${round.wait}ms;animation-delay:-${gone}ms"></i></span>`;
+  }
+  const me = round.seats.some((p) => p.me) ? "" : round.waiting.some((p) => p.me) ? " · you're in the round after" : party ? "" : ready ? "" : " · tick ready to take a seat";
+  const others = round.waiting.filter((p) => !p.me);
+  const after = others.length ? ` · also waiting: ${others.map((p) => esc(p.name)).join(", ")}` : "";
+  return `<span class="round">next round ${drawn} <span class="round-when">${when}${me}${after}</span></span>`;
+}
+/// The seconds left, on the lobby's line and over the screen.
+function countDown() {
+  const left = roundAt === null ? null : Math.max(0, Math.ceil((roundAt - Date.now()) / 1000));
+  for (const count of document.querySelectorAll(".round-count")) count.textContent = left === null ? "" : `${left}s`;
+}
+setInterval(countDown, 250);
 
 /// A match, laid over the board's screen: getting ready, with the rule
 /// (one life; the last one standing wins); then who is left and the frags
 /// as they come; this player's death, and by whose hand; and the winner.
 let lobbyState = null;
-function showMatch({ state, match, result } = {}) {
+function showMatch({ state, match, result, round } = {}) {
   const body = $("screen")?.querySelector(".body");
   if (!body) return;
   let overlay = body.querySelector(".match-overlay");
@@ -2560,6 +2595,13 @@ function showMatch({ state, match, result } = {}) {
     }
   } else if (result && Date.now() - result.at < 8_000) {
     parts.push(`<div class="banner">${result.you ? "You won!" : result.winner ? `${esc(result.winner)} won` : "No one won"}<small>back in the lobby</small></div>`);
+  }
+  // In the lobby with a seat in the next round: when it starts, over the
+  // screen too, where a player in full screen is looking.
+  if (!match && round?.seats.some((p) => p.me)) {
+    const n = round.seats.length;
+    const when = round.starting ? "starting now…" : n < 2 ? "waiting for one more player" : roundAt === null ? "starts soon" : `starts in <span class="round-count"></span>`;
+    parts.push(`<div class="hud">next round · ${n} of ${round.size} ready · ${when}</div>`);
   }
   overlay.innerHTML = parts.join("");
 }

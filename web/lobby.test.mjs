@@ -172,3 +172,39 @@ test("a match's frags are told by name, and its winner by everyone", () => {
   }
   assert.equal(bob.agent.view().result.you, true);
 });
+
+test("the round forming is in every page's view: its seats, and when it starts", () => {
+  const { all, tick } = pages(["ann", "bob", "cy"], 4);
+  const [ann, bob, cy] = all;
+  tick();
+  assert.deepEqual(ann.agent.view().round.seats, [], "no one is ready");
+  assert.equal(ann.agent.view().round.startsIn, null);
+  ann.agent.setReady(true);
+  tick();
+  assert.deepEqual(cy.agent.view().round.seats, [{ name: "ann", me: false }]);
+  assert.equal(cy.agent.view().round.startsIn, null, "one player is no round");
+  bob.agent.setReady(true);
+  tick();
+  // ann, ready longest, proposes it; the others count down with her.
+  const mine = ann.agent.view().round;
+  assert.deepEqual(mine.seats, [{ name: "ann", me: true }, { name: "bob", me: false }]);
+  assert.equal(mine.startsIn, ROUND_WAIT_MS);
+  for (const page of [bob, cy]) assert.equal(page.agent.view().round.startsIn, ROUND_WAIT_MS, `${page.name} was told when`);
+  tick(4_200);
+  for (const page of all) assert.equal(page.agent.view().round.startsIn, ROUND_WAIT_MS - 4_200, `${page.name} counts down`);
+  // bob leaves it: the round is off, for everyone.
+  bob.agent.setReady(false);
+  tick();
+  for (const page of all) assert.equal(page.agent.view().round.startsIn, null, `${page.name} sees it off`);
+});
+
+test("more ready players than a match seats wait for the round after", () => {
+  const { all, tick } = pages(["ann", "bob", "cy"], 2);
+  const [ann, bob, cy] = all;
+  tick();
+  // In one go, so no round of two starts before cy is ready too.
+  for (const page of all) page.agent.setReady(true);
+  const round = cy.agent.view().round;
+  assert.equal(round.seats.length, 2);
+  assert.deepEqual(round.waiting, [{ name: "cy", me: true }]);
+});

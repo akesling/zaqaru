@@ -115,6 +115,7 @@ export class LobbyAgent {
     this.seen = ""; // the end of the serial text last read
     this.saidAt = -Infinity;
     this.roundSince = null; // since when this agent has had a round of two
+    this.roundPlayers = 0; // how many are in it
     this.player = null; // this board's player number in its match
     this.frags = []; // { at, killer, victim } numbers, this match's
     this.roster = new Map(); // this match's players' numbers -> names, as said
@@ -159,7 +160,8 @@ export class LobbyAgent {
     const now = this.now();
     if (from === this.id) return;
     if (message.t === "here") {
-      this.peers.set(from, { ...message, seen: now });
+      // Its round starts so long after it said so: clocks differ, waits do not.
+      this.peers.set(from, { ...message, seen: now, roundAt: message.round ? now + message.round.in : null });
       // Kept for the match, though the player leave it.
       if (this.match && message.match === this.match.id && message.player) this.roster.set(message.player, message.name);
     } else if (message.t === "propose" && message.players.includes(this.id)) {
@@ -263,29 +265,34 @@ export class LobbyAgent {
   /// The open round, as this agent sees it: the ready players not in a
   /// match or a party, ready longest first. The first of them proposes it.
   round(now) {
-    if (!this.ready || this.party || !this.free()) {
+    const before = this.roundSince === null ? 0 : this.roundPlayers;
+    this.roundPlayers = 0;
+    const queue = this.queue();
+    if (!this.ready || this.party || !this.free() || queue[0].id !== this.id || queue.length < 2) {
       this.roundSince = null;
+      if (before) this.say(); // the round this agent had is off
       return;
     }
-    const others = [...this.peers].filter(([, p]) => p.ready && !p.party && this.peerFree(p));
-    const queue = [[this.id, { readySince: this.readySince }], ...others].sort(([a, p], [b, q]) => p.readySince - q.readySince || (a < b ? -1 : 1));
-    if (queue[0][0] !== this.id) {
-      this.roundSince = null;
-      return;
-    }
-    const players = queue.slice(0, this.size).map(([id]) => id);
-    if (players.length < 2) {
-      this.roundSince = null;
-      return;
-    }
+    const players = queue.slice(0, this.size).map(({ id }) => id);
     this.roundSince ??= now;
+    this.roundPlayers = players.length;
     if (players.length >= this.size || now - this.roundSince >= ROUND_WAIT_MS) this.propose(players);
+    else if (before !== players.length) this.say(); // so the others can count it down too
+  }
+
+  /// Who waits for the next round, ready longest first: the ready players
+  /// not in a match or a party, this one among them if it is one.
+  queue() {
+    const queue = [...this.peers].filter(([, p]) => p.ready && !p.party && this.peerFree(p)).map(([id, p]) => ({ id, name: p.name, readySince: p.readySince }));
+    if (this.ready && !this.party && this.free()) queue.push({ id: this.id, name: this.name, readySince: this.readySince, me: true });
+    return queue.sort((p, q) => p.readySince - q.readySince || (p.id < q.id ? -1 : 1));
   }
 
   propose(players) {
     const match = `${this.id.slice(0, 6)}-${this.next++}`;
     this.proposal = { match, players, accepted: [this.id], answered: new Set(), at: this.now() };
     this.roundSince = null;
+    this.roundPlayers = 0;
     this.space.broadcast({ t: "propose", match, players, party: this.party === this.id ? this.id : null });
   }
 
@@ -340,6 +347,8 @@ export class LobbyAgent {
       state: this.state,
       match: this.match?.id ?? null,
       player: this.player,
+      // The round this agent is to propose, and how long until it does.
+      round: this.roundSince === null ? null : { in: Math.max(0, ROUND_WAIT_MS - (this.saidAt - this.roundSince)), players: this.roundPlayers },
     });
   }
 
@@ -356,6 +365,22 @@ export class LobbyAgent {
     const who = (n) => (n === 0 ? null : this.roster.get(n) ?? `player ${n}`);
     const players = this.match?.players ?? [];
     const out = new Set(this.frags.map((f) => f.victim));
+    // The next round: who has a seat in it, who waits for the one after, and
+    // how long until it starts unless it fills first. The first in the queue
+    // proposes it, so the wait is that agent's: this one's own, or as said.
+    const queue = this.queue();
+    const first = queue[0];
+    const now = this.now();
+    const startsAt = queue.length < 2 ? null : first.me ? (this.roundSince === null ? now : this.roundSince) + ROUND_WAIT_MS : this.peers.get(first.id)?.roundAt ?? null;
+    const seat = ({ name, me }) => ({ name, me: !!me });
+    const round = {
+      seats: queue.slice(0, this.size).map(seat),
+      waiting: queue.slice(this.size).map(seat),
+      size: this.size,
+      wait: ROUND_WAIT_MS,
+      startsIn: startsAt === null ? null : Math.max(0, startsAt - now),
+      starting: !!this.proposal || !!this.commitment,
+    };
     return {
       id: this.id,
       name: this.name,
@@ -372,6 +397,7 @@ export class LobbyAgent {
       },
       result: this.result && { match: this.result.match, winner: this.result.winner && nameOf(this.result.winner), you: this.result.winner === this.id, at: this.result.at },
       size: this.size,
+      round,
       everyone,
       matches: [...matches].map(([id, players]) => ({ id, players })),
     };
