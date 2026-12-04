@@ -88,9 +88,10 @@ ZAQARU_RELAY=https://relay.example.com tools/site/build-site.sh ../hubris-doom-n
 npx wrangler pages deploy site --project-name <name>    # or any static host
 ```
 
-Players open `/` (which goes to `web/play.html`), name themselves and host a
-lobby, or open an invite link someone sent them. The hosting tab keeps the
-lobby, so it stays open while people play.
+Players open `/`, which starts Doom on its own (`web/?demo=doom`). Its bar's
+"multiplayer: join the LAN" takes them to the lobby (`web/play.html`), where
+they name themselves, or they open an invite link someone sent them; the
+lobby's bar has the way back to Doom alone.
 
 - **The module.** It is 54 MB, and Cloudflare Pages takes files of at most
   25 MiB, so by default the script splits it into 24 MiB parts. The page

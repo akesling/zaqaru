@@ -10,7 +10,8 @@
 #
 #   npx wrangler pages deploy site --project-name <name>
 #
-# and open play.html. With ZAQARU_MODULE_URL set — the module in an R2
+# and open it: Doom alone, with the way into the lobby (web/play.html) on its
+# bar. With ZAQARU_MODULE_URL set — the module in an R2
 # bucket, say, public and with a CORS rule letting the site GET it — the
 # page loads it from there, and the module is left in the site directory's
 # parent as doom.wasm, to upload; otherwise it is split into parts the site
@@ -81,8 +82,9 @@ fi
 # What the site says of itself: its relay and its module. Whoever deploys a
 # release may edit it rather than build again.
 printf '{"relay":%s,"module":"%s"}\n' "$( [ -n "${ZAQARU_RELAY:-}" ] && printf '"%s"' "$ZAQARU_RELAY" || printf null)" "$module" > "$site/web/site.json"
-# The site's front door is the play page.
-printf '<!doctype html><meta http-equiv="refresh" content="0; url=web/play.html"><a href="web/play.html">play</a>\n' > "$site/index.html"
+# The site's front door is Doom alone, whose bar has the way into the lobby
+# (and the lobby's, the way back).
+printf '<!doctype html><meta http-equiv="refresh" content="0; url=web/?demo=doom"><a href="web/?demo=doom">play</a>\n' > "$site/index.html"
 # Modules are big and never change under a name: cache them; the page not.
 cat > "$site/_headers" <<'EOF'
 /web/demo/*

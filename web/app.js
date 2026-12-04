@@ -2789,7 +2789,11 @@ if (params.get("module")) {
   $("every").value = every;
   if (params.get("budget")) $("budget").value = params.get("budget");
   const fetchOptional = (name) => (params.get(name) ? fetch(params.get(name)).then((r) => (r.ok ? r.blob() : Promise.reject(`${params.get(name)}: ${r.status}`))) : Promise.resolve(null));
-  Promise.all([fetchModule(params.get("module")), fetchOptional("tape"), fetchOptional("snapshot"), siteSettings])
+  // Doom on a built site: the module where its site.json says (in parts, or
+  // in a bucket), as the lobby's page finds it; elsewhere, where just dev
+  // builds it.
+  const module = demoName === "doom" ? siteSettings.then((settings) => settings?.module ?? params.get("module")) : Promise.resolve(params.get("module"));
+  Promise.all([module.then(fetchModule), fetchOptional("tape"), fetchOptional("snapshot"), siteSettings])
     .then(([m, t, s]) => loadFiles(m, t, s, every))
     .catch((why) => ($("status").textContent = String(why)));
 }
