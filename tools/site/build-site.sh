@@ -66,6 +66,14 @@ done
 [ -f "$repo/web/brotli.wasm" ] && cp "$repo/web/brotli.wasm" "$site/web/"
 cp -R "$repo/web/lan-iroh" "$site/web/lan-iroh"
 rm -f "$site/web/lan-iroh/.gitignore"
+# Every script, stylesheet and wasm the pages name by a relative address is
+# named with this build's version, so a browser or a CDN that keeps scripts
+# for hours (Cloudflare's browser cache TTL, say) never runs last release's
+# app.js against this release's page: the pages themselves are revalidated
+# on every load, and their new addresses miss any old copy.
+version=$(git -C "$repo" rev-parse --short=12 HEAD)
+find "$site/web" -maxdepth 2 \( -name '*.html' -o -name '*.js' -o -name '*.mjs' \) -print0 |
+  xargs -0 perl -pi -e "s{([\"'])(\\.{1,2}/[\\w./-]+\\.(?:m?js|css|wasm))\\1}{\\1\\2?v=$version\\1}g"
 # The module: at ZAQARU_MODULE_URL, uploaded there by whoever deploys; or
 # split into parts here, with a manifest the page joins them by.
 if [ -n "${ZAQARU_MODULE_URL:-}" ]; then
