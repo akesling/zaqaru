@@ -13,10 +13,11 @@ import urllib.request
 
 DEMOS = ("django", "jupyter", "hubris", "doom")
 
-# The Hubris the board demos are built from: the `doom` branch of the fork,
-# which is Hubris's master and the Doom app on it.
+# The Hubris the board demos are built from: the `doom-net` branch of the
+# fork, which is Hubris's master, the Doom app on it, and its netgames over
+# the board's Ethernet, which the lobby (web/play.html) plays.
 HUBRIS_REMOTE = os.environ.get("ZAQARU_HUBRIS_REMOTE", "https://github.com/akesling/hubris.git")
-HUBRIS_COMMIT = "948b315b374466758e20fa304d994b9788c2ba84"
+HUBRIS_COMMIT = "bca65190d9fd7fcfe21a364461944c8398bc3d87"
 
 # The shareware Doom WAD, version 1.9: id Software's to give away, and not
 # ours to commit. A release of this repository's holds it for the build,

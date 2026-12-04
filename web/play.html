@@ -29,8 +29,9 @@
   // The player's page is the debugger's, in play mode, on the Doom module:
   // see web/app.js for the parameters.
   // site.json, beside this page, may say where the module is (build-site.sh
-  // writes it; whoever deploys may change it).
-  let MODULE = "demo/doom.parts.json";
+  // writes it; whoever deploys may change it). Without one, the module is
+  // where `just dev` builds it.
+  let MODULE = "demo/doom/doom.wasm";
   fetch("site.json").then((r) => (r.ok ? r.json() : {})).then((site) => (MODULE = site?.module ?? MODULE)).catch(() => {});
   // A handler set this way cancels its event when it returns false, so it
   // returns nothing: a key that is not Enter is typed.
