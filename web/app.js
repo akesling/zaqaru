@@ -551,6 +551,13 @@ function reveal(level) {
 }
 $("reveal").querySelector(".next").onclick = () => reveal(REVEALS[REVEALS.indexOf(revealed) + 1] ?? "zaqaru");
 $("reveal").querySelector(".back").onclick = () => reveal("game");
+// From Doom alone into the lobby. The board takes its Ethernet address from
+// the page's iroh node as it boots, so a running board cannot join a LAN:
+// the lobby's page asks a name and loads the same Doom again, on one.
+const toLan = $("reveal").querySelector(".lan");
+toLan.hidden = demoName !== "doom";
+// Embedded in the demos' page, the lobby takes the whole tab.
+toLan.onclick = () => ((embedded ? window.top : window).location.href = new URL("play.html", location.href).href);
 
 // ---- the timeline ------------------------------------------------------------
 //

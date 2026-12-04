@@ -103,6 +103,7 @@
   #reveal button { font: inherit; padding: 4px 12px; border-radius: 6px; border: 1px solid #8886; background: transparent; color: inherit; cursor: pointer; }
   #reveal button.next { background: var(--accent, #4a8); color: #000; border-color: transparent; font-weight: 600; }
   #reveal .where { opacity: .75; }
+  #reveal button.lan { margin-left: 18px; border-color: var(--accent, #4a8); }
   /* Play: a player's page, not a debugger's — the LAN, the lobby and the
      board's screen, large, and nothing else (&play). */
   body.play header, body.play #timeline, body.play #events-panel { display: none !important; }
@@ -481,7 +482,7 @@
 </style>
 </head>
 <body>
-<nav id="reveal"><span class="where"></span><button type="button" class="back">← the game</button><button type="button" class="next"></button></nav>
+<nav id="reveal"><span class="where"></span><button type="button" class="back">← the game</button><button type="button" class="next"></button><button type="button" class="lan" hidden title="Reload into the lobby: everyone on this page, peer to peer over iroh, quartered into one-life deathmatches">multiplayer: join the LAN ⇄</button></nav>
 <header>
   <label>demo <select id="demo"><option value="">Custom</option><option value="django">Django</option><option value="jupyter">Jupyter Notebook</option><option value="hubris">Hubris</option><option value="doom">Doom</option></select></label>
   <button id="reset" title="Reload the snapshot; discards guest changes">reset</button>
