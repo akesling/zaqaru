@@ -52,7 +52,7 @@ Each player's tab runs Hubris's Doom on an emulated STM32H753, inside an x86-64 
 2. Name your iroh relay in \`web/site.json\`: \`{"relay": "https://relay.example.com", ...}\`. With \`null\`, pages use n0's public relays, which are for development only. Every player must reach the same relay.
 3. To serve the module from a bucket (R2) rather than the site, upload \`$name-doom.wasm\` and set \`"module"\` in \`web/site.json\` to its URL. The bucket must allow \`GET\` from the site's origin (CORS). Otherwise leave it: the site serves the module itself, in parts of at most 24 MiB.
 
-Players open \`/\`, name themselves and host a lobby, or open an invite link. The hosting tab keeps the lobby, so it must stay open.
+Players open \`/\`, pick a name, and are in the lobby with everyone else there, peer to peer: no page hosts it. They tick ready for the next round, which the lobby counts down to, or start a party and share its link.
 
 ## Sources
 
