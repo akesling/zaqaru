@@ -184,6 +184,19 @@ export class ScreenView {
       this.fullButton.textContent = full ? "Exit full screen" : "⛶ Full screen";
       this.onfullscreen?.(full);
     });
+    // The widest the screen can be with all of it, and the bar under it,
+    // on the display, below whatever is above it on the page: for a
+    // player's page, where the lobby's lines above come and go.
+    const fit = () => {
+      if (document.fullscreenElement === this.body) return;
+      const top = this.canvas.getBoundingClientRect().top + scrollY;
+      const under = this.body.querySelector(".screen-bar").offsetHeight + 16;
+      const width = Math.max(320, Math.floor((innerHeight - top - under) * 1.6));
+      if (width !== this.fitted) document.body.style.setProperty("--screen-fit", `${(this.fitted = width)}px`);
+    };
+    new ResizeObserver(fit).observe(document.body);
+    addEventListener("resize", fit);
+    document.addEventListener("fullscreenchange", fit);
     setInterval(() => this.sendMouse(), MOUSE_MS);
     const tick = () => {
       this.poll();
