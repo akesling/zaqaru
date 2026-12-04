@@ -24,6 +24,8 @@
   #events-panel { background: Canvas; padding: 6px 10px; overflow: auto; min-height: 0; display: flex; flex-direction: column; }
   #events-panel h2 { display: flex; gap: 8px; align-items: center; }
   #events { overflow: auto; flex: 1; }
+  #events .events-space { position: relative; min-height: 100%; }
+  #events .events-rows { position: absolute; left: 0; right: 0; min-width: max-content; }
   #custom-filter { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; font-size: 11px; padding: 4px 8px; border-bottom: 1px solid var(--line); }
   #custom-filter[hidden] { display: none; }
   #custom-filter select, #custom-filter input { font: inherit; font-size: 11px; flex: 1 1 9em; min-width: 0; max-width: 16em; }

@@ -564,8 +564,8 @@ toLan.onclick = () => ((embedded ? window.top : window).location.href = new URL(
 // Two kinds of event on one axis of retired instructions: the syscalls the
 // kernel stamped, and the exchanges with the host — placed at the syscall
 // each was made in. A run is a million events long before it is
-// interesting, so the list holds rows only for a window around the present
-// and rebuilds the window when the present leaves it.
+// interesting, so the list draws only the rows in sight and a margin of
+// WINDOW on each side, over a space as tall as all of them.
 
 const WINDOW = 150;
 let rendered = { from: -1, to: -1, filter: "" };
@@ -821,65 +821,72 @@ function rowHtml(event) {
 /// scrolls it out of sight, so a live run adding rows does not pull them
 /// back; it does again once they scroll back to it or seek.
 let followNow = true;
-function nowInView(list) {
-  const marked = list.querySelector(".event.now");
-  if (!marked) return false;
-  const row = marked.getBoundingClientRect();
-  const box = list.getBoundingClientRect();
-  return row.bottom > box.top && row.top < box.bottom;
+/// The list is as tall as all its rows, so its scrollbar says where the
+/// reader is in the whole run, and only the rows in sight and a margin are
+/// drawn, laid over that height where they belong. Past the height a
+/// browser will lay out, a pixel of scrolling stands for more than a pixel
+/// of rows.
+const EVENTS_HIGH = 15_000_000;
+let rowHeight = 0;
+/// Where the list is scrolled to, in rows: the first row in sight (a
+/// fraction, between two), how many fit, and the scrollTop for a first row.
+function eventsView(list) {
+  const total = events.length;
+  const shown = Math.max(1, Math.ceil(list.clientHeight / rowHeight));
+  const span = Math.max(0, total - shown);
+  const scrollable = Math.max(1, list.scrollHeight - list.clientHeight);
+  return { total, shown, span, top: span ? Math.min(span, (list.scrollTop / scrollable) * span) : 0, scrollTopOf: (row) => (span ? (row / span) * scrollable : 0) };
 }
-/// The row the list is drawn around while not following: the one at the
-/// top where the reader is, so the rows they scrolled to stay drawn.
-let viewCenter = null;
-const topRowOf = (list) => {
-  const top = list.getBoundingClientRect().top;
-  return [...list.querySelectorAll(".event")].find((r) => r.getBoundingClientRect().bottom > top);
-};
+let scrolling = false;
 $("events").addEventListener(
   "scroll",
   () => {
-    const list = $("events");
-    followNow = nowInView(list);
-    if (followNow) return void (viewCenter = null);
-    const row = topRowOf(list);
-    if (!row) return;
-    const index = Number(row.dataset.index);
-    // Near the drawn rows' ends, draw more around where the reader is.
-    if (viewCenter === null || Math.abs(index - viewCenter) > WINDOW / 3) {
-      viewCenter = index;
-      requestAnimationFrame(() => renderEvents());
-    }
+    if (!rowHeight) return;
+    const { top, shown } = eventsView($("events"));
+    const now = position();
+    followNow = now >= top && now < top + shown;
+    if (scrolling) return;
+    scrolling = true;
+    requestAnimationFrame(() => ((scrolling = false), renderEvents()));
   },
   { passive: true },
 );
 // Moving the instant yourself, by the timeline's controls or a row, follows it
 // again; so does changing the filter, which renumbers the rows.
 for (const [id, type] of [["timeline", "click"], ["timeline", "input"], ["events", "click"], ["filter", "change"], ["custom-filter", "change"], ["custom-filter", "input"]]) {
-  $(id).addEventListener(type, () => ((followNow = true), (viewCenter = null)), true);
+  $(id).addEventListener(type, () => (followNow = true), true);
 }
 
 function renderEvents(force = false) {
   const list = $("events");
+  let space = list.querySelector(".events-space");
+  if (!space) {
+    list.innerHTML = `<div class="events-space"><div class="events-rows"></div></div>`;
+    space = list.firstElementChild;
+  }
+  const drawn = space.firstElementChild;
+  if (!rowHeight) {
+    drawn.innerHTML = `<div class="event">0</div>`;
+    rowHeight = drawn.firstElementChild.getBoundingClientRect().height || 16;
+    rendered = { from: -1, to: -1, filter: "" };
+  }
+  space.style.height = `${Math.min(events.length * rowHeight, EVENTS_HIGH)}px`;
   const filter = filterKey();
   const now = position();
-  const center = followNow || viewCenter === null ? now : Math.min(viewCenter, events.length - 1);
-  const from = Math.max(0, center - WINDOW);
-  const to = Math.min(events.length, center + WINDOW);
-  if (force || from !== rendered.from || to !== rendered.to || filter !== rendered.filter) {
-    // Not following: the row at the top stays where the reader left it.
-    let anchor = null;
-    if (!followNow) {
-      const row = topRowOf(list);
-      if (row) anchor = { index: row.dataset.index, offset: row.getBoundingClientRect().top - list.getBoundingClientRect().top };
-    }
+  let view = eventsView(list);
+  // Following, and the current row out of sight: scroll to it.
+  if (followNow && (now < view.top || now >= view.top + view.shown - 1)) {
+    list.scrollTop = view.scrollTopOf(Math.min(view.span, Math.max(0, now - Math.floor(view.shown / 2))));
+    view = eventsView(list);
+  }
+  const first = Math.floor(view.top);
+  // The rows drawn change only when those in sight near their ends.
+  const inside = first - WINDOW / 3 >= rendered.from && first + view.shown + WINDOW / 3 <= rendered.to;
+  if (force || filter !== rendered.filter || !(inside || (rendered.from === 0 && first + view.shown <= rendered.to) || (rendered.to === view.total && first - WINDOW / 3 >= rendered.from))) {
+    const from = Math.max(0, first - WINDOW);
+    const to = Math.min(view.total, first + view.shown + WINDOW);
     rendered = { from, to, filter };
-    list.innerHTML = "";
-    if (from > 0) {
-      const elided = document.createElement("div");
-      elided.className = "elided";
-      elided.textContent = `… ${from.toLocaleString()} earlier`;
-      list.appendChild(elided);
-    }
+    const rows = document.createDocumentFragment();
     for (let index = from; index < to; index++) {
       const event = events[index];
       const row = document.createElement("div");
@@ -890,24 +897,18 @@ function renderEvents(force = false) {
       if (pid !== undefined) row.style.borderLeftColor = colorOf(pid);
       if (event.kind === "hubris") row.style.borderLeftColor = bench.taskColor(hubris[event.index].task);
       row.innerHTML = rowHtml(event);
-      list.appendChild(row);
+      rows.appendChild(row);
     }
-    if (to < events.length) {
-      const elided = document.createElement("div");
-      elided.className = "elided";
-      elided.textContent = `… ${(events.length - to).toLocaleString()} later`;
-      list.appendChild(elided);
-    }
-    const kept = anchor && list.querySelector(`.event[data-index="${anchor.index}"]`);
-    if (kept) list.scrollTop += kept.getBoundingClientRect().top - list.getBoundingClientRect().top - anchor.offset;
+    drawn.replaceChildren(rows);
   }
-  for (const row of list.querySelectorAll(".event")) {
+  // The drawn rows placed so that the row at `view.top` is at the top of
+  // what is in sight.
+  drawn.style.top = `${list.scrollTop - (view.top - rendered.from) * rowHeight}px`;
+  for (const row of drawn.children) {
     const index = Number(row.dataset.index);
     row.classList.toggle("past", index <= now);
     row.classList.toggle("now", index === now);
   }
-  const marked = list.querySelector(".event.now");
-  if (marked && followNow) marked.scrollIntoView({ block: "nearest" });
 }
 
 // A click on a row seeks to it and opens what it is about; a click on a
