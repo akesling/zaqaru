@@ -54,6 +54,35 @@ const SCAN_CODES = {
   MetaLeft: [0x1d], MetaRight: [0xe0, 0x1d],
 };
 
+/// The keys' layouts: which key stands for which, before it is a scan code.
+/// `wasd` moves with W A S D as games do now: W and S are the up and down
+/// arrows, A and D the strafe keys (, and .), E is Space; and the mouse only
+/// turns, where in Doom it walks too. `classic` is the keyboard as it is,
+/// which is Doom's own layout, and the one to type letters in.
+export const LAYOUTS = {
+  wasd: { name: "WASD + mouse", keys: { KeyW: "ArrowUp", KeyS: "ArrowDown", KeyA: "Comma", KeyD: "Period", KeyE: "Space" }, mouseWalks: false },
+  classic: { name: "Classic (arrows)", keys: {}, mouseWalks: true },
+};
+const LAYOUT_KEY = "zaqaru-screen-layout";
+
+/// Doom's controls, for the cheat sheet: what it does, the keys for it in
+/// each layout, and the mouse's.
+const CONTROLS = [
+  ["Move", { wasd: "W S", classic: "↑ ↓ · mouse" }],
+  ["Turn", { wasd: "mouse · ← →", classic: "← → · mouse" }],
+  ["Strafe", { wasd: "A D", classic: ", . · Alt + ← →" }],
+  ["Fire", { wasd: "left click · Ctrl", classic: "Ctrl · ⌘ · left click" }],
+  ["Open / use", { wasd: "E · Space", classic: "Space" }],
+  ["Run", { wasd: "Shift", classic: "Shift" }],
+  ["Weapons", { wasd: "1 – 7", classic: "1 – 7" }],
+  ["Map", { wasd: "Tab", classic: "Tab" }],
+  ["Menu · back", { wasd: "Esc", classic: "Esc" }],
+  ["Choose", { wasd: "Enter", classic: "Enter" }],
+  ["Chat (in a match)", { wasd: "T", classic: "T" }],
+  ["Screen size", { wasd: "− =", classic: "− =" }],
+  ["Brightness", { wasd: "F11", classic: "F11" }],
+];
+
 const MOUSE_MS = 30;
 const MOUSE = 0xf0;
 
@@ -73,11 +102,13 @@ export class ScreenView {
     this.pushedAt = 0;
     this.frame = null; // the count of the frame drawn
     this.busy = false;
-    this.held = new Set();
+    this.held = new Set(); // the keys the board has down, by name
+    this.down = new Map(); // the keyboard's keys down -> the key each stood for
     this.shown = 0; // frames drawn, and since when, for the rate
     this.since = performance.now();
-    body.innerHTML = `<canvas class="screen-canvas" tabindex="0" title="click, then play: the mouse turns, walks and fires (right button strafes); arrows move, Ctrl or ⌘ fires, Space opens, Alt strafes, Shift runs; Esc lets the mouse go, and again for the menu. The button below fills the display. Alt-click a pixel to ask where it came from"></canvas>
-      <div class="screen-bar"><button type="button" class="screen-full" hidden>⛶ Full screen</button><span class="dim screen-status">no frame yet</span></div>`;
+    body.innerHTML = `<canvas class="screen-canvas" tabindex="0" title="click, then play: W A S D move, the mouse turns and fires, E or Space opens, Shift runs (Controls, below, has every key and the classic layout); Esc lets the mouse go, and again for the menu. The button below fills the display. Alt-click a pixel to ask where it came from"></canvas>
+      <div class="screen-bar"><button type="button" class="screen-full" hidden>⛶ Full screen</button><button type="button" class="screen-keys" aria-expanded="false">⌨ Controls</button><span class="dim screen-status">no frame yet</span></div>
+      <div class="screen-sheet" hidden></div>`;
     this.body = body;
     this.canvas = body.querySelector("canvas");
     this.status = body.querySelector(".screen-status");
@@ -85,6 +116,23 @@ export class ScreenView {
     this.fullButton = body.querySelector(".screen-full");
     this.fullButton.hidden = !this.canFullscreen;
     this.fullButton.addEventListener("click", () => this.fullscreen());
+    // The keys' layout, as chosen here before; and the sheet that says
+    // what the keys are and chooses it.
+    this.layout = "wasd";
+    try {
+      const kept = localStorage.getItem(LAYOUT_KEY);
+      if (LAYOUTS[kept]) this.layout = kept;
+    } catch {
+      // No storage here: the layout lasts as long as the page.
+    }
+    this.sheet = body.querySelector(".screen-sheet");
+    this.keysButton = body.querySelector(".screen-keys");
+    this.keysButton.addEventListener("click", () => this.showSheet(this.sheet.hidden));
+    this.sheet.addEventListener("click", (event) => {
+      const layout = event.target.dataset?.layout;
+      if (layout) this.setLayout(layout);
+      else if (event.target.dataset?.act === "close") this.showSheet(false);
+    });
     this.canvas.addEventListener("keydown", (event) => this.key(event, true));
     this.canvas.addEventListener("keyup", (event) => this.key(event, false));
     // Keys still down when the screen loses the focus are let go, or the
@@ -92,6 +140,7 @@ export class ScreenView {
     this.canvas.addEventListener("blur", () => {
       for (const code of this.held) this.send(code, false);
       this.held.clear();
+      this.down.clear();
     });
     this.canvas.addEventListener("pointerdown", (event) => {
       // Alt-click, the pointer free: where that pixel came from, not a game.
@@ -176,15 +225,60 @@ export class ScreenView {
   }
 
   key(event, down) {
-    const code = SCAN_CODES[event.code];
+    // The key the layout makes of it; a key let go is the one that went
+    // down, whatever the layout is by then.
+    const name = down ? LAYOUTS[this.layout].keys[event.code] ?? event.code : this.down.get(event.code) ?? event.code;
+    const code = SCAN_CODES[name];
     if (!code) return;
     event.preventDefault();
     event.stopPropagation();
     // The board knows a key is held: a repeat is nothing new.
     if (event.repeat) return;
-    if (down) this.held.add(event.code);
-    else this.held.delete(event.code);
-    this.send(event.code, down);
+    if (down) {
+      this.down.set(event.code, name);
+      if (this.held.has(name)) return; // already down, by the other key for it
+      this.held.add(name);
+    } else {
+      this.down.delete(event.code);
+      // Two keys may stand for one (E and Space): it is up when both are.
+      if ([...this.down.values()].includes(name)) return;
+      this.held.delete(name);
+    }
+    this.send(name, down);
+  }
+
+  /// The keys' layout from now on: the keys held are let go first.
+  setLayout(layout) {
+    if (!LAYOUTS[layout]) return;
+    for (const code of this.held) this.send(code, false);
+    this.held.clear();
+    this.down.clear();
+    this.layout = layout;
+    try {
+      localStorage.setItem(LAYOUT_KEY, layout);
+    } catch {
+      // Kept for this page only.
+    }
+    if (!this.sheet.hidden) this.showSheet(true);
+  }
+
+  /// The cheat sheet, over the screen: Doom's controls in the layout
+  /// chosen, and the choice of layout.
+  showSheet(on) {
+    this.sheet.hidden = !on;
+    this.keysButton.setAttribute("aria-expanded", String(on));
+    if (!on) return this.canvas.focus();
+    const choice = Object.entries(LAYOUTS)
+      .map(([id, l]) => `<button type="button" data-layout="${id}" aria-pressed="${id === this.layout}">${l.name}</button>`)
+      .join("");
+    const rows = CONTROLS.map(([what, keys]) => `<tr><th>${what}</th><td>${keys[this.layout].split(" · ").map((k) => `<kbd>${k}</kbd>`).join(" ")}</td></tr>`).join("");
+    const note =
+      this.layout === "wasd"
+        ? "W A S D E stand for other keys here, so they can't be typed in the game (chat, save names): switch to Classic for that."
+        : "Doom's own keys. The mouse walks as well as turns; the right button strafes.";
+    this.sheet.innerHTML = `<div class="sheet-head"><b>Controls</b><span class="sheet-layouts">${choice}</span><button type="button" data-act="close" aria-label="Close">✕</button></div>
+      <table>${rows}</table>
+      <p>Click the screen to give it the keys and the mouse. Esc lets the mouse go; Esc again is Doom's menu.</p><p>${note}</p>`;
   }
 
   send(name, down) {
@@ -196,6 +290,8 @@ export class ScreenView {
   /// A mouse packet, when the mouse has moved or a button changed: at most
   /// a signed byte of movement each way, the rest kept for the next.
   sendMouse() {
+    // Where the mouse only turns, its way up and down is dropped.
+    if (!LAYOUTS[this.layout].mouseWalks) this.moved[1] = 0;
     const [x, y] = this.moved;
     if (!x && !y && this.buttons === this.sentButtons) return;
     const clamp = (n) => Math.max(-127, Math.min(127, Math.trunc(n)));

@@ -114,6 +114,20 @@
   #screen > .body:fullscreen .screen-bar { position: absolute; right: 12px; bottom: 10px; margin: 0; }
   #screen > .body:fullscreen .screen-full { background: #000a; border-color: #fff6; font-weight: 400; opacity: .7; }
   #screen > .body:fullscreen .screen-full:hover { opacity: 1; }
+  /* The cheat sheet: the game's controls, over the screen, and the choice of layout. */
+  .screen-keys { font: inherit; padding: 4px 12px; border-radius: 6px; border: 1px solid #8886; background: none; color: inherit; cursor: pointer; }
+  #screen > .body:fullscreen .screen-keys { background: #000a; border-color: #fff6; color: #fff; opacity: .7; }
+  #screen > .body:fullscreen .screen-keys:hover { opacity: 1; }
+  .screen-sheet { position: absolute; z-index: 2; top: 10px; left: 50%; transform: translateX(-50%); width: min(420px, calc(100% - 20px)); max-height: calc(100% - 20px); overflow: auto; box-sizing: border-box; padding: 10px 14px; border-radius: 10px; background: #000d; color: #fff; font: 13px/1.5 ui-monospace, Menlo, monospace; }
+  .screen-sheet .sheet-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+  .screen-sheet .sheet-layouts { margin-left: auto; display: flex; gap: 4px; }
+  .screen-sheet button { font: inherit; padding: 2px 8px; border-radius: 5px; border: 1px solid #fff5; background: none; color: #fff; cursor: pointer; }
+  .screen-sheet button[aria-pressed="true"] { background: #e66; border-color: #e66; color: #000; font-weight: 600; }
+  .screen-sheet table { width: 100%; border-collapse: collapse; }
+  .screen-sheet th { text-align: left; font-weight: 400; opacity: .8; padding: 1px 8px 1px 0; white-space: nowrap; }
+  .screen-sheet td { text-align: right; }
+  .screen-sheet kbd { font: inherit; display: inline-block; padding: 0 6px; margin-left: 3px; border: 1px solid #fff5; border-radius: 4px; background: #fff1; }
+  .screen-sheet p { margin: 6px 0 0; opacity: .8; font-size: 12px; }
   /* A match, laid over the screen: its state, the frags, the winner. */
   .match-overlay { position: absolute; inset: 0; pointer-events: none; font: 600 15px/1.4 ui-monospace, Menlo, monospace; color: #fff; text-shadow: 0 1px 3px #000, 0 0 6px #000; }
   .match-overlay .hud { position: absolute; top: 8px; left: 12px; }
