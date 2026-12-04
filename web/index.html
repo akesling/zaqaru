@@ -107,16 +107,18 @@
   #reveal .where { opacity: .75; }
   #reveal button.lan { margin-left: 18px; border-color: var(--accent, #4a8); }
   /* Play: a player's page, not a debugger's — the LAN, the lobby and the
-     board's screen, large, and nothing else (&play). */
-  body.play header, body.play #timeline, body.play #events-panel { display: none !important; }
-  body.play #store > :not(#panels) { display: none !important; }
-  body.play #panels > * { display: none !important; }
-  body.play #panels > #screen:not([hidden]) { display: block !important; max-width: none; border: 0; }
-  body.play #panels { display: block !important; max-width: none !important; margin: 0 !important; }
-  body.play main { display: block; }
+     board's screen, large, and nothing else (&play) — while it is at the
+     game; the bar's next steps show the board, the bench and zaqaru as for
+     Doom alone. */
+  body.play.opening.reveal-game header, body.play.opening.reveal-game #timeline, body.play.opening.reveal-game #events-panel { display: none !important; }
+  body.play.opening.reveal-game #store > :not(#panels) { display: none !important; }
+  body.play.opening.reveal-game #panels > * { display: none !important; }
+  body.play.opening.reveal-game #panels > #screen:not([hidden]) { display: block !important; max-width: none; border: 0; }
+  body.play.opening.reveal-game #panels { display: block !important; max-width: none !important; margin: 0 !important; }
+  body.play.opening.reveal-game main { display: block; }
   /* As wide as leaves the whole of it, and the bar under it, on the display below what is above it (screen.js measures that, as --screen-fit). */
-  body.play .screen-canvas { max-width: min(100vw, var(--screen-fit, 160vh)); }
-  body.play #screen > h2 { display: none; }
+  body.play.opening.reveal-game .screen-canvas { max-width: min(100vw, var(--screen-fit, 160vh)); }
+  body.play.opening.reveal-game #screen > h2 { display: none; }
   .screen-canvas { display: block; width: 100%; max-width: min(960px, max(320px, calc((100vh - 160px) * 1.6))); aspect-ratio: 8 / 5; margin: 0 auto; image-rendering: pixelated; background: #000; outline: none; }
   .screen-canvas:focus { box-shadow: 0 0 0 2px var(--accent, #4a8); }
   #screen > .body { position: relative; }
