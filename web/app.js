@@ -329,6 +329,7 @@ worker.onmessage = (event) => {
     return;
   }
   if (message.type === "loaded") {
+    document.body.classList.remove("booting");
     live = message.live;
     origin = message.origin;
     total = message.total;
@@ -564,6 +565,18 @@ if (playerPage) {
 }
 // Embedded in the demos' page, the lobby takes the whole tab.
 toLan.onclick = () => ((embedded ? window.top : window).location.href = new URL(playerPage ? "./?demo=doom" : "play.html", location.href).href);
+
+// A bench (a terminal on a port, or a board with a screen) or a player's page
+// is laid out as one from the first frame, not once its module has loaded:
+// until then, the game's place says it is loading, rather than the debugger's
+// whole page showing while a 50 MB module arrives.
+{
+  const asked = new URLSearchParams(location.search);
+  if (asked.has("terminal") || demo?.terminal) {
+    document.body.classList.add("opening", "bench", "booting");
+    reveal(asked.get("reveal") ?? (demo?.screen || playerPage ? "game" : "bench"));
+  }
+}
 
 // ---- the timeline ------------------------------------------------------------
 //
@@ -2795,5 +2808,8 @@ if (params.get("module")) {
   const module = demoName === "doom" ? siteSettings.then((settings) => settings?.module ?? params.get("module")) : Promise.resolve(params.get("module"));
   Promise.all([module.then(fetchModule), fetchOptional("tape"), fetchOptional("snapshot"), siteSettings])
     .then(([m, t, s]) => loadFiles(m, t, s, every))
-    .catch((why) => ($("status").textContent = String(why)));
+    .catch((why) => {
+      document.body.classList.remove("booting");
+      $("status").textContent = String(why);
+    });
 }

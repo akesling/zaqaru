@@ -105,6 +105,11 @@
   #reveal button { font: inherit; padding: 4px 12px; border-radius: 6px; border: 1px solid #8886; background: transparent; color: inherit; cursor: pointer; }
   #reveal button.next { background: var(--accent, #4a8); color: #000; border-color: transparent; font-weight: 600; }
   #reveal .where { opacity: .75; }
+  /* Before the module has loaded: the game's place, saying so. */
+  body.booting #panels > * { display: none !important; }
+  body.booting #panels::before { content: "Loading Doom: an x86-64 Linux container with an emulated STM32 inside, about 55 MB the first time"; display: block; margin: 18vh auto 0; max-width: 40em; text-align: center; font: 15px/1.6 ui-monospace, Menlo, monospace; opacity: .75; }
+  body.booting #panels::after { content: ""; display: block; width: 28px; height: 28px; margin: 18px auto 0; border-radius: 50%; border: 3px solid #8884; border-top-color: var(--accent, #4a8); animation: booting 1s linear infinite; }
+  @keyframes booting { to { transform: rotate(360deg); } }
   #reveal button.lan { margin-left: 18px; border-color: var(--accent, #4a8); }
   /* Play: a player's page, not a debugger's — the LAN, the lobby and the
      board's screen, large, and nothing else (&play) — while it is at the
