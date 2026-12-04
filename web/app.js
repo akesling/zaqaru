@@ -323,6 +323,11 @@ function drawLanes() {
 worker.onmessage = (event) => {
   const message = event.data;
   if (message.type === "error") {
+    // A load that failed says so where the game would be, not behind it.
+    if (document.body.classList.contains("booting")) {
+      document.body.classList.remove("booting");
+      document.body.classList.add("boot-failed");
+    }
     $("status").textContent = message.message;
     busy = false;
     stop();

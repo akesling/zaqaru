@@ -72,7 +72,9 @@ rm -f "$site/web/lan-iroh/.gitignore"
 # app.js against this release's page: the pages themselves are revalidated
 # on every load, and their new addresses miss any old copy.
 version=$(git -C "$repo" rev-parse --short=12 HEAD)
-find "$site/web" -maxdepth 2 \( -name '*.html' -o -name '*.js' -o -name '*.mjs' \) -print0 |
+# The iroh bridge's own files (web/lan-iroh/) are left as wasm-bindgen wrote
+# them: their glue names the wasm's imports by these same relative strings.
+find "$site/web" -maxdepth 1 \( -name '*.html' -o -name '*.js' -o -name '*.mjs' \) -print0 |
   xargs -0 perl -pi -e "s{([\"'])(\\.{1,2}/[\\w./-]+\\.(?:m?js|css|wasm))\\1}{\\1\\2?v=$version\\1}g"
 # The module: at ZAQARU_MODULE_URL, uploaded there by whoever deploys; or
 # split into parts here, with a manifest the page joins them by.

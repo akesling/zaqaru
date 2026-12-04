@@ -110,6 +110,8 @@
   body.booting #panels::before { content: "Loading Doom: an x86-64 Linux container with an emulated STM32 inside, about 55 MB the first time"; display: block; margin: 18vh auto 0; max-width: 40em; text-align: center; font: 15px/1.6 ui-monospace, Menlo, monospace; opacity: .75; }
   body.booting #panels::after { content: ""; display: block; width: 28px; height: 28px; margin: 18px auto 0; border-radius: 50%; border: 3px solid #8884; border-top-color: var(--accent, #4a8); animation: booting 1s linear infinite; }
   @keyframes booting { to { transform: rotate(360deg); } }
+  /* A load that failed: the debugger's status line, which says why, at least shows. */
+  body.boot-failed.play header { display: flex !important; }
   #reveal button.lan { margin-left: 18px; border-color: var(--accent, #4a8); }
   /* Play: a player's page, not a debugger's — the LAN, the lobby and the
      board's screen, large, and nothing else (&play) — while it is at the
